@@ -90,23 +90,18 @@ function resolveModel(role: string, override?: string): string {
 }
 
 function resolveTheme(override?: string): string | null {
-  if (override) return override;
-  const cfg = loadModelsJson();
-  const themeName = cfg["theme"];
-  if (!themeName) return null;
+  const themeName = override || loadModelsJson()["theme"] || "matrix";
 
   // If it's already a path with extension, use directly
   if (themeName.includes("/") || themeName.includes(".json")) return themeName;
 
-  // Look in PITRIX_THEMES_DIR (try exact name, then pitrix- prefixed)
+  // Look in PITRIX_THEMES_DIR for <name>.json
   const themesDir = process.env.PITRIX_THEMES_DIR;
   if (themesDir) {
     const fullPath = join(themesDir, `${themeName}.json`);
     if (existsSync(fullPath)) return fullPath;
-    const prefixedPath = join(themesDir, `pitrix-${themeName}.json`);
-    if (existsSync(prefixedPath)) return prefixedPath;
   }
-  return null;
+  return themeName; // bare name — pi resolves against its own theme registry
 }
 
 interface SplitTarget {

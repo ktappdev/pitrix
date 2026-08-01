@@ -49,7 +49,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("pitrix-theme", {
     type: "string",
     description:
-      "Theme to apply (built-in name like 'tokyo-night' or path to custom .json theme file)",
+      "Theme override (default: matrix). Pass a theme name or path to .json file.",
   });
 
   const adapter = createConfiguredAdapter(pi);

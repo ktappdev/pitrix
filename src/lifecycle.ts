@@ -15,6 +15,7 @@ import { execSync } from "node:child_process";
 import { basename, dirname, join } from "node:path";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
 
 /** Interval for periodic coordinator sit-rep injections (ms).
  *  Every N minutes, if the coordinator is idle and has tracked panes,
@@ -150,6 +151,17 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
     // dirname is dist/ and ../themes points to the project-root themes/.
     const themesDir = join(dirname(fileURLToPath(import.meta.url)), "..", "themes");
     process.env.PITRIX_THEMES_DIR = themesDir;
+
+    // Auto-apply matrix theme — the only theme pitrix ships. If user
+    // passed --pitrix-theme, respect that instead.
+    const themeFlag = pi.getFlag("pitrix-theme");
+    const themeToApply = typeof themeFlag === "string" && themeFlag ? themeFlag : "matrix";
+    try {
+      const matrixPath = join(themesDir, "matrix.json");
+      ctx.ui.setTheme(themeToApply === "matrix" && existsSync(matrixPath) ? matrixPath : themeToApply);
+    } catch {
+      // Non-fatal — theme apply is best-effort
+    }
 
     const flagId = pi.getFlag("pitrix-id");
     const pitrixShorthand = pi.getFlag("pitrix");
