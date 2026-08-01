@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/src/modes/interactive/theme/theme-schema.json",
-  "name": "gruvbox-dark",
+  "name": "pitrix-gruvbox-dark",
   "vars": {
     "accent": "#83a598",
     "accent2": "#8ec07c",

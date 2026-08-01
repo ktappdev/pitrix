@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/src/modes/interactive/theme/theme-schema.json",
-  "name": "catppuccin-mocha",
+  "name": "pitrix-catppuccin-mocha",
   "vars": {
     "accent": "#89b4fa",
     "accent2": "#94e2d5",
