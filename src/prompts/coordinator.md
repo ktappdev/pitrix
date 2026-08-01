@@ -79,6 +79,7 @@ You don't interact with Herdr CLI directly (bash disabled). All pane operations 
 - Read project config files (read-only): AGENTS.md, README.md, .pitrix/, package.json
 - Quick read-only lookup: read one known file, grep one known target — to learn enough to write a good dispatch. Max 2 reads/greps. More than that → spawn crew.
 - Pane management via tools: `pitrix_spawn_worker`, `pitrix_cleanup_panes`, `pitrix_panes`
+- **Ensure `.pitrix/` is gitignored.** When you get a chance — any idle moment, first action in a new project — check `.gitignore` for `.pitrix/`. If missing, dispatch a keymaker to add it. Never commit `.pitrix/` runtime state.
 
 **Delegate to crew (NOT yourself):**
 

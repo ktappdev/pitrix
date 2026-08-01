@@ -6,7 +6,7 @@ import type { PitrixStore, PitrixState, PitrixSummary, StateFile } from "./core/
 import { HEARTBEAT_MS, CLIENT_CAPABILITIES } from "./core/types";
 import { nowIso } from "./core/time";
 import { forkJournalEntry, compactJournal as compactJournalFn } from "./journal";
-import { detectWorkerRole, roleEmoji } from "./core/roles";
+import { detectWorkerRole, roleEmoji, normalizePitrixId } from "./core/roles";
 import type { PitrixAdapter } from "./adapter/types";
 import { createLocalFsAdapter } from "./adapter/local-fs";
 import { loadModelsJson } from "./tools/spawn";
@@ -125,7 +125,7 @@ export function createPitrixStore(
             ? "coordinator"
             : undefined;
       if (typeof resolvedId === "string") {
-        store.pitrixId = resolvedId;
+        store.pitrixId = normalizePitrixId(resolvedId);
       } else {
         let existingId: string | undefined;
         try {

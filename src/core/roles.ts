@@ -15,6 +15,23 @@ export const WORKER_ROLES = [
   "merovingian",
 ] as const;
 
+/** Coordinator aliases — Matrix character names that mean "coordinator".
+ *  "morpheus" is the canonical Matrix name; "coordinator" kept for
+ *  compatibility with the picode lineage. Both resolve to the same role. */
+const COORDINATOR_ALIASES = new Set(["coordinator", "morpheus"]);
+
+/** Normalize a pitrix-id to its canonical coordinator id. If the id is a
+ *  known coordinator alias (morpheus, coordinator), returns "coordinator".
+ *  Otherwise returns the id unchanged. */
+export function normalizePitrixId(id: string): string {
+  return COORDINATOR_ALIASES.has(id.toLowerCase()) ? "coordinator" : id;
+}
+
+/** Is this pitrix-id a coordinator (by alias)? */
+export function isCoordinatorId(id: string): boolean {
+  return COORDINATOR_ALIASES.has(id.toLowerCase());
+}
+
 /** Explorer is a legacy alias for scout/tank. Keep one canonical runtime role. */
 export function detectWorkerRole(id: string): string {
   const normalized = id.toLowerCase();

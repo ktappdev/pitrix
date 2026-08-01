@@ -42,13 +42,13 @@ You need a few things installed first:
 The examples below use a shell alias called `pitrix` that expands to `pi --pitrix-id`. So:
 
 ```bash
-pitrix coordinator
+pitrix morpheus
 ```
 
 is the same as:
 
 ```bash
-pi --pitrix-id coordinator
+pi --pitrix-id morpheus
 ```
 
 Set up the alias once in your shell config if you like:
@@ -76,14 +76,14 @@ pi -e git:github.com/ktappdev/pitrix@main --pitrix-id my-pitrix
 Open a few terminals. In each one, start a pitrix with a unique name:
 
 ```bash
-# Terminal 1: the coordinator
-pitrix coordinator
+# Terminal 1: the coordinator (Morpheus)
+pitrix morpheus
 
-# Terminal 2: a builder
-pitrix builder
+# Terminal 2: recon (Tank)
+pitrix tank
 
-# Terminal 3: an explorer
-pitrix explorer
+# Terminal 3: web infiltration (Trinity)
+pitrix trinity
 ```
 
 That is the whole setup. Each pitrix figures out its role from its name. A name like `builder-1` or `reviewer-a` becomes the `builder` or `reviewer` role automatically. Any name that does not match a known role becomes a generic worker.
