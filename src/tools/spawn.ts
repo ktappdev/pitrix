@@ -90,7 +90,7 @@ function resolveModel(role: string, override?: string): string {
 }
 
 function resolveTheme(override?: string): string | null {
-  const themeName = override || loadModelsJson()["theme"] || "matrix";
+  const themeName = override || loadModelsJson()["theme"] || "pitrix-matrix";
 
   // If it's already a path with extension, use directly
   if (themeName.includes("/") || themeName.includes(".json")) return themeName;

@@ -155,10 +155,10 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
     // Auto-apply matrix theme — the only theme pitrix ships. If user
     // passed --pitrix-theme, respect that instead.
     const themeFlag = pi.getFlag("pitrix-theme");
-    const themeToApply = typeof themeFlag === "string" && themeFlag ? themeFlag : "matrix";
+    const themeToApply = typeof themeFlag === "string" && themeFlag ? themeFlag : "pitrix-matrix";
     try {
-      const matrixPath = join(themesDir, "matrix.json");
-      ctx.ui.setTheme(themeToApply === "matrix" && existsSync(matrixPath) ? matrixPath : themeToApply);
+      const matrixPath = join(themesDir, "pitrix-matrix.json");
+      ctx.ui.setTheme(themeToApply === "pitrix-matrix" && existsSync(matrixPath) ? matrixPath : themeToApply);
     } catch {
       // Non-fatal — theme apply is best-effort
     }
