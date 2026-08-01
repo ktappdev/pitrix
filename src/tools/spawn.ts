@@ -98,11 +98,13 @@ function resolveTheme(override?: string): string | null {
   // If it's already a path with extension, use directly
   if (themeName.includes("/") || themeName.includes(".json")) return themeName;
 
-  // Look in PITRIX_THEMES_DIR
+  // Look in PITRIX_THEMES_DIR (try exact name, then pitrix- prefixed)
   const themesDir = process.env.PITRIX_THEMES_DIR;
   if (themesDir) {
     const fullPath = join(themesDir, `${themeName}.json`);
     if (existsSync(fullPath)) return fullPath;
+    const prefixedPath = join(themesDir, `pitrix-${themeName}.json`);
+    if (existsSync(prefixedPath)) return prefixedPath;
   }
   return null;
 }

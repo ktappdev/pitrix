@@ -1,0 +1,25 @@
+{
+  "id": "coordinator",
+  "pid": 66761,
+  "cwd": "/Users/kentaylor/developer/pitrix/pitrix",
+  "parent": null,
+  "role": "coordinator",
+  "sessionFile": "/Users/kentaylor/.pi/agent/sessions/--Users-kentaylor-developer-pitrix-pitrix--/2026-08-01T13-30-07-880Z_019fbd84-8a88-78c7-945b-3f903dc68bfb.jsonl",
+  "state": "stopped",
+  "status": "stopped",
+  "holdReason": null,
+  "obligations": [],
+  "owed": [],
+  "barriers": [],
+  "startedAt": "2026-08-01T13:30:12.273Z",
+  "lastSeen": "2026-08-01T13:30:12.379Z",
+  "updatedAt": "2026-08-01T13:30:12.379Z",
+  "capabilities": [
+    "urgency",
+    "barriers",
+    "deliverAfter",
+    "expiresAt",
+    "journal",
+    "canary"
+  ]
+}
