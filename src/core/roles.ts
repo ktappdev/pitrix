@@ -26,7 +26,7 @@ export function detectWorkerRole(id: string): string {
       normalized.startsWith(`${candidate}.`),
   );
   if (role) return role;
-  // Legacy aliases from picode → pitrix
+  // Legacy role aliases → pitrix roles
   if (
     normalized === "scout" ||
     normalized.startsWith("scout-") ||
