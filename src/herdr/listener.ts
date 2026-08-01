@@ -65,7 +65,7 @@ const STARTUP_GRACE_MS = 5_000;
 export interface HerdrListenerHandle {
   stop: () => void;
   /** Register a pane ID as tracked — only events for tracked panes are
-   *  injected into the coordinator session. Called by spawn_worker. */
+   *  injected into the coordinator session. Called by pitrix_spawn_worker. */
   trackPane: (paneId: string) => void;
   /** Stop tracking a pane ID. */
   untrackPane: (paneId: string) => void;
@@ -74,7 +74,7 @@ export interface HerdrListenerHandle {
 }
 
 /** Module-level singleton — set by lifecycle.ts on coordinator startup,
- *  read by spawn_worker to track newly spawned panes. */
+ *  read by pitrix_spawn_worker to track newly spawned panes. */
 let activeHandle: HerdrListenerHandle | null = null;
 
 /** Set the active listener handle (called by lifecycle.ts). */
@@ -82,7 +82,7 @@ export function setListenerHandle(handle: HerdrListenerHandle | null): void {
   activeHandle = handle;
 }
 
-/** Track a pane ID on the active listener (called by spawn_worker).
+/** Track a pane ID on the active listener (called by pitrix_spawn_worker).
  *  No-op if no listener is running. */
 export function trackPane(paneId: string): void {
   activeHandle?.trackPane(paneId);
@@ -103,7 +103,7 @@ export function getTrackedPaneCount(): number {
  *
  *  Only close/exit events for **tracked** pane IDs are injected — this
  *  prevents stale panes from previous sessions from flooding the coordinator.
- *  spawn_worker calls trackPane() for each pane it creates or reuses.
+ *  pitrix_spawn_worker calls trackPane() for each pane it creates or reuses.
  *
  *  Resilience features:
  *  - All state in closure (no module globals — safe with multiple instances)

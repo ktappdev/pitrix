@@ -33,7 +33,7 @@ function herdrJson(args: string): Record<string, unknown> {
   try {
     return JSON.parse(raw);
   } catch (e) {
-    console.error(`[spawn_worker] herdr JSON parse failed for: ${args} — ${String(e)}`);
+    console.error(`[pitrix_spawn_worker] herdr JSON parse failed for: ${args} — ${String(e)}`);
     return {};
   }
 }
@@ -506,7 +506,7 @@ function findEmptyPane(
 
 export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
   pi.registerTool({
-    name: "spawn_worker",
+    name: "pitrix_spawn_worker",
     label: "Spawn Worker",
     description:
       "Spawn a new worker pane in one call: splits the current pane, names it, launches pi with the right model/theme, and waits for it to be ready.",
@@ -546,7 +546,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
     }),
     async execute(_id, params, _signal, _onUpdate, _ctx) {
       if (store.role !== "coordinator") {
-        return err("spawn_worker is coordinator-only — send work to your coordinator instead.");
+        return err("pitrix_spawn_worker is coordinator-only — send work to your coordinator instead.");
       }
 
       const paneId = process.env.HERDR_PANE_ID;
@@ -555,7 +555,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
 
       if (!paneId || !workspaceId) {
         return err(
-          "HERDR_PANE_ID / HERDR_WORKSPACE_ID not set — spawn_worker only works inside Herdr panes.",
+          "HERDR_PANE_ID / HERDR_WORKSPACE_ID not set — pitrix_spawn_worker only works inside Herdr panes.",
         );
       }
 
@@ -677,7 +677,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
                 message:
                   paneCount === 0
                     ? `Tab ${targetTabId} has no panes — it may be invalid. Try a different tab or create a new one with pitrix_tab_create().`
-                    : `Tab ${targetTabId} is full (${paneCount} panes, none ≥20% to split). Call pitrix_tab_create() then retry spawn_worker with the new tab_id.`,
+                    : `Tab ${targetTabId} is full (${paneCount} panes, none ≥20% to split). Call pitrix_tab_create() then retry pitrix_spawn_worker with the new tab_id.`,
               };
               return {
                 content: [
@@ -725,7 +725,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
         // 8. Build launch command (only for new panes)
         const parts = ["pi"];
         if (model) parts.push(`--model ${shellQuote(model)}`);
-        if (theme) parts.push(`--theme ${shellQuote(theme)}`);
+        if (theme) parts.push(`--pitrix-theme ${shellQuote(theme)}`);
         parts.push(`--pitrix-id ${shellQuote(uniqueId)}`);
         const launchCmd = parts.join(" ");
 
@@ -817,7 +817,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
           details: result,
         };
       } catch (e) {
-        return err(`spawn_worker unexpected error: ${String(e)}`);
+        return err(`pitrix_spawn_worker unexpected error: ${String(e)}`);
       }
     },
   });

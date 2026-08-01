@@ -27,7 +27,7 @@ export function extractRole(label: string): string {
  *  the truth and doesn't spawn duplicates or protect zombies.
  *
  *  `idle`/`done`/`unknown`/`stopped` are passed through unchanged — a stale
- *  idle worker is still idle (just dead), and cleanup_panes already treats
+ *  idle worker is still idle (just dead), and pitrix_cleanup_panes already treats
  *  unknown/stopped as cleanup candidates.
  *
  *  Returns the input status if the pitrix's state.json can't be found or

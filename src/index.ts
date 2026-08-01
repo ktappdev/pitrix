@@ -46,7 +46,7 @@ export default function (pi: ExtensionAPI) {
     type: "string",
     description: "Backend connection URL (e.g. Restate ingress URL) — ignored by the local backend",
   });
-  pi.registerFlag("theme", {
+  pi.registerFlag("pitrix-theme", {
     type: "string",
     description:
       "Theme to apply (built-in name like 'tokyo-night' or path to custom .json theme file)",

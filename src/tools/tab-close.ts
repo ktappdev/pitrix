@@ -22,7 +22,7 @@ export function registerTabCloseTool(pi: ExtensionAPI, store: PitrixStore) {
     name: "pitrix_tab_close",
     label: "Close Tab",
     description:
-      "Close an empty or stale Herdr tab in the current workspace. Refuses to close the coordinator's own tab or tabs with working/blocked panes. Use after cleanup_panes() when a tab is empty. Pass force=true to close tabs with idle/done panes too.",
+      "Close an empty or stale Herdr tab in the current workspace. Refuses to close the coordinator's own tab or tabs with working/blocked panes. Use after pitrix_cleanup_panes() when a tab is empty. Pass force=true to close tabs with idle/done panes too.",
     promptSnippet: "Close an empty Herdr tab after workers are cleaned up.",
     parameters: Type.Object({
       tab_id: Type.String({
@@ -91,12 +91,12 @@ export function registerTabCloseTool(pi: ExtensionAPI, store: PitrixStore) {
 
         if (hasWorking) {
           return err(
-            `Tab ${tabId} has working/blocked panes — close those first with cleanup_panes(pane_id=...) or wait for them to finish.`,
+            `Tab ${tabId} has working/blocked panes — close those first with pitrix_cleanup_panes(pane_id=...) or wait for them to finish.`,
           );
         }
         if (hasIdle && !params.force) {
           return err(
-            `Tab ${tabId} has idle/done panes — pass force=true to close them along with the tab, or run cleanup_panes(force=true) first.`,
+            `Tab ${tabId} has idle/done panes — pass force=true to close them along with the tab, or run pitrix_cleanup_panes(force=true) first.`,
           );
         }
       } catch {

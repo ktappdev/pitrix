@@ -144,7 +144,7 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
 
   pi.on("session_start", async (_event, ctx) => {
     // Export bundled themes dir so worker spawn commands can resolve
-    // --theme <name> to an absolute file path (pi treats --theme as a
+    // --pitrix-theme <name> to an absolute file path (pi treats --pitrix-theme as a
     // file path, not a name). In ESM, __dirname doesn't exist — derive
     // it from import.meta.url. At runtime this is dist/lifecycle.js, so
     // dirname is dist/ and ../themes points to the project-root themes/.
@@ -176,8 +176,8 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
         "pitrix_purge",
         "pitrix_panes",
         "pitrix_pane_read",
-        "spawn_worker",
-        "cleanup_panes",
+        "pitrix_spawn_worker",
+        "pitrix_cleanup_panes",
         "pitrix_run",
       ]);
       pi.setActiveTools(pi.getActiveTools().filter(name => !PITRIX_TOOLS.has(name)));

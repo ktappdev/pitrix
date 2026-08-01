@@ -18,7 +18,7 @@ function herdrJson(args: string): Record<string, unknown> {
   try {
     return JSON.parse(raw) as Record<string, unknown>;
   } catch (e) {
-    console.error(`[cleanup_panes] herdr JSON parse failed for: ${args} — ${String(e)}`);
+    console.error(`[pitrix_cleanup_panes] herdr JSON parse failed for: ${args} — ${String(e)}`);
     return {};
   }
 }
@@ -27,7 +27,7 @@ function herdrJson(args: string): Record<string, unknown> {
 
 export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
   pi.registerTool({
-    name: "cleanup_panes",
+    name: "pitrix_cleanup_panes",
     label: "Cleanup Panes",
     description:
       "Close stale herdr worker panes spawned by the coordinator. Removes panes with role labels (builder, reviewer, tester, worker, scout, bug-hunter, designer, planner, runner, explorer) that are not working. Use when the pitrix list is cluttered with dead workers. Pass pane_id to close a specific pane. Pass force=true to close idle/done workers too (e.g. when user says 'close all').",
@@ -42,7 +42,7 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
       pane_id: Type.Optional(
         Type.String({
           description:
-            "Close a specific pane by ID (e.g. w1:p2). When provided, only that pane is targeted — no bulk scan. Get the ID from pitrix_panes() or spawn_worker return.",
+            "Close a specific pane by ID (e.g. w1:p2). When provided, only that pane is targeted — no bulk scan. Get the ID from pitrix_panes() or pitrix_spawn_worker return.",
         }),
       ),
       force: Type.Optional(
@@ -54,13 +54,13 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
     }),
     async execute(_id, params, _signal, _onUpdate, _ctx) {
       if (store.role !== "coordinator") {
-        return err("cleanup_panes is coordinator-only — report pane problems to your coordinator.");
+        return err("pitrix_cleanup_panes is coordinator-only — report pane problems to your coordinator.");
       }
 
       const workspaceId = process.env.HERDR_WORKSPACE_ID;
 
       if (!workspaceId) {
-        return err("HERDR_WORKSPACE_ID not set — cleanup_panes only works inside Herdr panes.");
+        return err("HERDR_WORKSPACE_ID not set — pitrix_cleanup_panes only works inside Herdr panes.");
       }
 
       const currentPaneId = process.env.HERDR_PANE_ID || "";
@@ -107,7 +107,7 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
           // targeting and we only need to protect working panes and our own pane.
           if (agentStatus === "working" || agentStatus === "blocked") {
             return err(
-              `Pane ${targetId} is ${agentStatus} — cleanup_panes protects active/blocked workers. Inspect or unblock it first.`,
+              `Pane ${targetId} is ${agentStatus} — pitrix_cleanup_panes protects active/blocked workers. Inspect or unblock it first.`,
             );
           }
 
@@ -255,7 +255,7 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
           },
         };
       } catch (e) {
-        return err(`cleanup_panes unexpected error: ${String(e)}`);
+        return err(`pitrix_cleanup_panes unexpected error: ${String(e)}`);
       }
     },
   });

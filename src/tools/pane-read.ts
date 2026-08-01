@@ -28,7 +28,7 @@ export function registerPaneReadTool(pi: ExtensionAPI) {
     parameters: Type.Object({
       pane_id: Type.String({
         description:
-          "Pane ID to read (e.g. w1:p2). Get from pitrix_panes(), spawn_worker return, or worker's last pitrix_send reply.",
+          "Pane ID to read (e.g. w1:p2). Get from pitrix_panes(), pitrix_spawn_worker return, or worker's last pitrix_send reply.",
       }),
       lines: Type.Optional(
         Type.Number({
@@ -56,7 +56,7 @@ export function registerPaneReadTool(pi: ExtensionAPI) {
       const paneId = (params.pane_id || "").trim();
       if (!paneId) {
         return err(
-          "pane_id is required — get it from pitrix_panes(), spawn_worker return, or worker's pitrix_send reply.",
+          "pane_id is required — get it from pitrix_panes(), pitrix_spawn_worker return, or worker's pitrix_send reply.",
         );
       }
 

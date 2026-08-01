@@ -3469,7 +3469,7 @@ describe("tools/cleanup-panes: targeted pane_id validation (no herdr needed)", (
     process.env.HERDR_WORKSPACE_ID = "w1";
     process.env.HERDR_PANE_ID = "w1:p1";
     try {
-      const r = await callTool(h, "cleanup_panes", { pane_id: "w1:p1" });
+      const r = await callTool(h, "pitrix_cleanup_panes", { pane_id: "w1:p1" });
       assert.strictEqual(r.details.ok, false);
       assert.match(r.content[0].text, /own pane/);
     } finally {
@@ -3519,7 +3519,7 @@ describe("tools/cleanup-panes: WORKER_ROLE_PATTERN", () => {
 });
 
 describe("tools/cleanup-panes: targeted close skips role check", () => {
-  // When pane_id is explicitly provided, cleanup_panes should NOT refuse
+  // When pane_id is explicitly provided, pitrix_cleanup_panes should NOT refuse
   // to close panes with empty/non-worker labels. Dead panes lose labels.
   // This test verifies the validation path: we mock herdr to return a pane
   // with empty label and unknown status, and expect it to proceed (not error).
@@ -3541,7 +3541,7 @@ describe("tools/cleanup-panes: targeted close skips role check", () => {
       // Pane doesn't exist → herdr pane get fails → "not found" error
       // If the role check still ran first, we'd never reach this path
       // because empty label would trigger "does not match" error.
-      const r = await callTool(h, "cleanup_panes", { pane_id: "w1:pZZ" });
+      const r = await callTool(h, "pitrix_cleanup_panes", { pane_id: "w1:pZZ" });
       assert.strictEqual(r.details.ok, false);
       // Should say "not found", NOT "does not match a worker role"
       assert.match(r.content[0].text, /not found/);
@@ -3559,8 +3559,8 @@ describe("tools/spawn: threadIdExists checks pitrix state", () => {
   // with status=running and a dead PID, then verifying spawn auto-suffixes.
   //
   // Since threadIdExists is module-internal, we test via the public behavior:
-  // spawn_worker should auto-suffix when a pitrix-id is already running.
-  // We can't easily call spawn_worker without herdr, so we verify the logic
+  // pitrix_spawn_worker should auto-suffix when a pitrix-id is already running.
+  // We can't easily call pitrix_spawn_worker without herdr, so we verify the logic
   // by checking the state file detection directly.
   it("detects running pitrix in state.json with live PID pattern", () => {
     const pitrixesRoot = join(tmpDir, ".pitrix", "pitrixes", "builder-3");

@@ -34,7 +34,7 @@ export function registerTabCreateTool(pi: ExtensionAPI, store: PitrixStore) {
     name: "pitrix_tab_create",
     label: "Create Tab",
     description:
-      "Open a new Herdr tab in the current workspace for spawning workers when the current tab is full. Returns tab_id and root_pane_id. The root pane is empty — spawn workers into it with spawn_worker(tab=<tab_id>).",
+      "Open a new Herdr tab in the current workspace for spawning workers when the current tab is full. Returns tab_id and root_pane_id. The root pane is empty — spawn workers into it with pitrix_spawn_worker(tab=<tab_id>).",
     promptSnippet: "Open a new Herdr tab for worker spawning when the current tab is full.",
     parameters: Type.Object({
       label: Type.Optional(
