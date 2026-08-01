@@ -1,0 +1,13 @@
+{
+  "name": "pi-postbox",
+  "owner": {
+    "name": "ktappdev"
+  },
+  "plugins": [
+    {
+      "name": "postbox",
+      "source": "./claude",
+      "description": "Postbox pitrix membership for Claude Code: MCP tools + push-delivery hooks over the shared .pitrix/ store."
+    }
+  ]
+}
