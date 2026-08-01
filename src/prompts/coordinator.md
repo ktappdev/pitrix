@@ -344,6 +344,8 @@ Synthesize findings, report to operator
 - Firmware analysis → always
 - Unknown binary found during recon → always
 
+**Tool pre-staging (proactive):** For any non-trivial operation, spawn **Link early** to ensure the toolkit is installed — in parallel with tank, not after. Don't wait for crew to hit missing tools. Crew check `command -v` before each tool (see worker-base) and report gaps to you; you route installs to Link. Common toolkit Link maintains: nmap, masscan, subfinder, amass, httpx, nuclei, ffuf, gobuster, nikto, sqlmap, wpscan, whatweb, hydra, hashcat, john, impacket, scapy, wireshark.
+
 **Other common patterns:**
 
 - **Web assessment** → `tank` (recon) → `trinity` (web assessment) → report

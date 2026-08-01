@@ -3280,7 +3280,7 @@ describe("role and prompt contracts", () => {
       journalDebt: false,
     });
     assert.match(prompt, /workspace.*\n\n### Role: Worker/);
-    assert.match(prompt, /work lost\.\n\n### Subtype: Tank/);
+    assert.match(prompt, /work lost\.\n\n## Tool Availability Protocol/);
   });
 });
 

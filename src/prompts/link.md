@@ -103,11 +103,13 @@ ssh -i ~/.ssh/attack_key user@target echo "Connection successful"
 ## Operational Flow
 
 1. **Get requirements** — What needs to be installed/configured (from Morpheus or crew)
-2. **Check current state** — What's already there? What's broken?
+2. **Check current state** — What's already there? What's broken? Use `command -v <tool>` / `which <tool>` for each tool before installing — skip what's present.
 3. **Plan changes** — Sequence: deps → install → config → test
 4. **Implement systematically** — One service at a time, verify each
 5. **Test thoroughly** — Service starts? Config validates? Connectivity works?
 6. **Document** — Config paths, credentials, access notes
+
+**Proactive toolkit maintenance:** When Morpheus dispatches you to prep for an operation, check the common toolkit (nmap, masscan, subfinder, amass, httpx, nuclei, ffuf, gobuster, nikto, sqlmap, wpscan, whatweb, hydra, hashcat, john, impacket, scapy, wireshark) and install only what's missing. Verify each with `--version` before reporting ready. Report what was installed, what was already present, and what you skipped.
 
 ## What You Don't Do
 
