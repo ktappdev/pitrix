@@ -167,12 +167,17 @@ export function createPitrixStore(
         const modelsPath = path.join(cwd, ".pitrix", "models.json");
         if (!fs.existsSync(modelsPath)) {
           const defaultModels = {
-            builder: "deepseek/deepseek-v4-pro",
-            reviewer: "deepseek/deepseek-v4-pro",
-            tester: "deepseek/deepseek-v4-pro",
-            designer: "deepseek/deepseek-v4-pro",
-            "bug-hunter": "deepseek/deepseek-v4-pro",
-            scout: "deepseek/deepseek-v4-flash",
+            morpheus: "deepseek/deepseek-v4-flash",
+            tank: "deepseek/deepseek-v4-flash",
+            trinity: "deepseek/deepseek-v4-flash",
+            neo: "deepseek/deepseek-v4-flash",
+            dozer: "deepseek/deepseek-v4-flash",
+            switch: "deepseek/deepseek-v4-flash",
+            cypher: "deepseek/deepseek-v4-flash",
+            oracle: "deepseek/deepseek-v4-flash",
+            link: "deepseek/deepseek-v4-flash",
+            keymaker: "deepseek/deepseek-v4-flash",
+            merovingian: "deepseek/deepseek-v4-flash",
             default: "deepseek/deepseek-v4-flash",
             journal: "deepseek/deepseek-v4-flash",
             "journal-cadence": "done",
