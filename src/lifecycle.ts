@@ -191,6 +191,8 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
         "pitrix_spawn_worker",
         "pitrix_cleanup_panes",
         "pitrix_run",
+        "pitrix_tab_create",
+        "pitrix_tab_close",
       ]);
       pi.setActiveTools(pi.getActiveTools().filter(name => !PITRIX_TOOLS.has(name)));
       return;
