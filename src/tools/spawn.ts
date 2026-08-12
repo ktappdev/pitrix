@@ -720,10 +720,17 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
         const theme = resolveTheme(params.theme);
 
         // 8. Build launch command (only for new panes)
+        // --append-system-prompt points workers at the Pitrix-specific persona file
+        // instead of the global ~/.pi/agent/APPEND_SYSTEM.md (which is for Ken's
+        // coding agent, not Pitrix). Passing the flag suppresses global discovery.
         const parts = ["pi"];
         if (model) parts.push(`--model ${shellQuote(model)}`);
         if (theme) parts.push(`--pitrix-theme ${shellQuote(theme)}`);
         parts.push(`--pitrix-id ${shellQuote(uniqueId)}`);
+        const pitrixPromptPath = `${process.env.HOME ?? ""}/.pi/agent/PITRIX_APPEND_SYSTEM.md`;
+        if (existsSync(pitrixPromptPath)) {
+            parts.push(`--append-system-prompt ${shellQuote(pitrixPromptPath)}`);
+        }
         const launchCmd = parts.join(" ");
 
         // 9. Run launch command in new/claimed pane (not for reused panes)
