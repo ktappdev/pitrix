@@ -77,6 +77,20 @@ export interface OwedReply {
   receivedAt: string;
 }
 
+/** A recently settled envelope id: at least one incoming reply carried
+ *  `re = id`, closing the matching obligation (or answering a plain note).
+ *  Kept as a bounded ring so `pitrix_wait` armed AFTER the reply landed can
+ *  still tell "a reply already arrived (you just haven't seen it yet)" apart
+ *  from "nothing has ever answered this id" (typo). Entries age out; a stale
+ *  entry only costs a less specific warning. */
+export interface SettledReply {
+  id: string;
+  settledAt: string;
+}
+
+/** How many settled ids to remember (oldest dropped first). */
+export const SETTLED_RING_MAX = 50;
+
 /** Waiting on multiple envelope ids: resolves when all (or any) get a reply.
  *  An optional `message` payload is injected on resolution — this is what
  *  subsumed the old local pub/sub subscriptions (§12.1). */
@@ -98,7 +112,6 @@ export const CLIENT_CAPABILITIES = [
   "barriers", // durable reply barriers (§12.1)
   "deliverAfter", // scheduled self-wakes honored
   "expiresAt", // stale mail discarded at drain (Rev 10)
-  "journal", // writes an observable journal stream (§8.3)
   "canary", // speaks the "Standing by" protocol (§9.4)
 ] as const;
 
@@ -115,6 +128,9 @@ export interface StateFile {
   obligations: Obligation[];
   owed: OwedReply[];
   barriers: Barrier[];
+  /** Recently settled ids (bounded ring). Optional in the file so state
+   *  written before this field existed still loads. */
+  settled?: SettledReply[];
   startedAt: string;
   lastSeen: string;
   updatedAt: string;
@@ -181,12 +197,11 @@ export interface PitrixStore extends PitrixData {
   init: (cwd: string, ctx: ExtensionContext) => Promise<void>;
   shutdown: (reason: string) => Promise<void>;
   listPcodes: () => Promise<PitrixSummary[]>;
-  /** Undefined on backends without the JournalAdapter extension. */
+  /** Undefined on backends without the JournalAdapter extension. Retained
+   *  read-only: `pitrix_journal(action="archive")` reads work journals that
+   *  were written before the papercut journal replaced them. */
   readJournal: (pitrixId: string) => Promise<string | undefined>;
   threadExists: (pitrixId: string) => Promise<boolean>;
-  forkJournal: (sessionFile: string) => void;
-  /** Fire-and-forget: if journal exceeds threshold, summarize oldest into one block. */
-  compactJournal: (sessionFile: string) => void;
   startHeartbeat: (onTick?: () => void | Promise<void>) => void;
   stopHeartbeat: () => void;
   startWatcher: (drainInbox: (ctx: ExtensionContext) => void, ctx: ExtensionContext) => void;
@@ -218,16 +233,6 @@ export interface PitrixData {
    *  capped — used only to pick reminder severity, not to gate whether one
    *  fires. Reset by any tool use, including the send that clears the debt. */
   owedSilentStreak: number;
-  /** In-memory only: fingerprint of (state, obligations, barriers) as of
-   *  the last journal write — lets turn_end skip forking a journal entry when
-   *  a turn produced no tool call and nothing structural changed. */
-  lastJournalSignature: string | null;
-  /** In-memory only: epoch ms of the last journal fork — rate-limits per-turn
-   *  journaling so a long run of quick tool turns doesn't produce one
-   *  near-duplicate entry (and one forked model call) per turn. */
-  lastJournalAt: number;
-  /** In-memory only: set when a turn's journal entry was rate-limited away —
-   *  the run owes one wrap-up entry at agent_end so the final state of the
-   *  work is never lost to the rate limit. */
-  journalDebt: boolean;
+  /** Recently settled envelope ids (bounded ring, durable) — see SettledReply. */
+  settled: SettledReply[];
 }

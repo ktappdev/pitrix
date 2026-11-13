@@ -5,6 +5,13 @@ import { resumeThread, suspendThread } from "./core/pitrix-ops";
 import type { Inbox } from "./inbox";
 import { checkBodySize } from "./tools/messaging";
 import { interactiveModelSelector, readModelsConfig } from "./commands-models";
+import {
+  formatIssues,
+  issueJournalPath,
+  issueSummary,
+  readIssues,
+  solveIssue,
+} from "../bin/issue-journal.mjs";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -44,84 +51,48 @@ export function registerCommands(pi: ExtensionAPI, store: PitrixStore, inbox: In
 
   pi.registerCommand("/pitrix-journal", {
     description:
-      "View, trim, clear, or compact the journal: /pitrix-journal [status|tail N|trim N|clear|compact]",
+      "Papercuts: /pitrix-journal [open|solved|all|show PC-001|solve PC-001 [note]|status]",
     async handler(args, ctx) {
       if (!checkActive(store, ctx)) return;
       try {
         await ctx.waitForIdle();
-        const trimmed = args.trim();
-        const subcommand = trimmed.split(/\s+/)[0] ?? "";
-
-        const journal = await store.readJournal(store.pitrixId);
-        const entries = journal ? journal.split(/\n(?=<!--)/).filter(Boolean) : [];
-
-        // No args → last 12 entries
-        if (!subcommand) {
-          const lines = entries.slice(-12).join("\n") || "(no journal yet)";
-          ctx.ui.notify(lines, "info");
-          return;
-        }
+        const words = args.trim().split(/\s+/).filter(Boolean);
+        const subcommand = words[0] ?? "open";
+        const id = words[1];
+        const note = words.slice(2).join(" ");
 
         if (subcommand === "status") {
-          const size = journal ? journal.length : 0;
-          const tsRe = /^<!--\s*(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}|COMPACTION)/;
-          const oldest = entries[0]?.match(tsRe)?.[1] ?? "(none)";
-          const newest = entries[entries.length - 1]?.match(tsRe)?.[1] ?? "(none)";
+          ctx.ui.notify(`${issueSummary(ctx.cwd)}\n${issueJournalPath(ctx.cwd)}`, "info");
+          return;
+        }
+        if (subcommand === "show") {
+          if (!id) throw new Error("Usage: /pitrix-journal show PC-001");
+          const issues = readIssues(ctx.cwd);
+          if (!issues.some(issue => issue.id === id))
+            throw new Error(`No issue ${id} found. Usage: /pitrix-journal show PC-001`);
+          ctx.ui.notify(formatIssues(issues, { id, status: "all", compact: false }), "info");
+          return;
+        }
+        if (subcommand === "solve") {
+          if (!id) throw new Error("Usage: /pitrix-journal solve PC-001 [resolution note]");
+          const result = await solveIssue(ctx.cwd, id, note);
           ctx.ui.notify(
-            `Journal: ${entries.length} entries, ${size} bytes\noldest: ${oldest}\nnewest: ${newest}`,
+            `${id}: ${result.alreadySolved ? "already solved" : "marked solved"}.`,
             "info",
           );
           return;
         }
-
-        if (subcommand === "tail") {
-          const n = parseInt(trimmed.split(/\s+/)[1] ?? "12", 10);
-          if (!Number.isFinite(n) || n < 1) {
-            ctx.ui.notify("Usage: /pitrix-journal tail N", "warning");
-            return;
-          }
-          const lines = entries.slice(-n).join("\n") || "(no journal yet)";
-          ctx.ui.notify(lines, "info");
+        if (!["open", "solved", "all"].includes(subcommand)) {
+          ctx.ui.notify(
+            "Usage: /pitrix-journal [open|solved|all|show PC-001|solve PC-001 [note]|status]. Old trim/clear/compact actions were removed to preserve issues.",
+            "warning",
+          );
           return;
         }
-
-        if (subcommand === "trim") {
-          const n = parseInt(trimmed.split(/\s+/)[1] ?? "100", 10);
-          if (!Number.isFinite(n) || n < 1) {
-            ctx.ui.notify("Usage: /pitrix-journal trim N", "warning");
-            return;
-          }
-          if (entries.length <= n) {
-            ctx.ui.notify(`Journal already at ${entries.length} entries (≤ ${n}).`, "info");
-            return;
-          }
-          const kept = entries.slice(-n);
-          const newContent = kept.join("\n") + "\n";
-          // setJournal acquires its own lock internally — no double-acquire.
-          await store.adapter.setJournal?.(store.pitrixId, newContent);
-          ctx.ui.notify(`Trimmed: ${entries.length} → ${kept.length} entries.`, "info");
-          return;
-        }
-
-        if (subcommand === "clear") {
-          // deleteJournal acquires its own lock internally.
-          await store.adapter.deleteJournal?.(store.pitrixId);
-          ctx.ui.notify("Journal deleted.", "info");
-          return;
-        }
-
-        if (subcommand === "compact") {
-          const sf = ctx.sessionManager.getSessionFile();
-          if (!sf) {
-            ctx.ui.notify("No session file — cannot fork compaction.", "error");
-            return;
-          }
-          store.compactJournal(sf);
-          ctx.ui.notify("Compact triggered (fire-and-forget).", "info");
-          return;
-        }
-
-        ctx.ui.notify("Usage: /pitrix-journal [status|tail N|trim N|clear|compact]", "warning");
+        ctx.ui.notify(
+          formatIssues(readIssues(ctx.cwd), { status: subcommand as "open" | "solved" | "all" }),
+          "info",
+        );
       } catch (e) {
         ctx.ui.notify(e instanceof Error ? e.message : String(e), "error");
       }

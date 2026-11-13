@@ -8,7 +8,7 @@
 
 - Pitrix-based multi-agent coordination (coordinator + worker roles)
 - Durable per-pitrix mailboxes with envelope message model
-- Auto-journaling with compaction
+- Shared papercut journal (`.pitrix/issues.md`) for tool/harness friction
 - Read-only coordinator mode with auto-spawned workers
 - Pluggable storage backends (local filesystem, Restate)
 - Per-project prompt overrides and worker model configuration
@@ -23,14 +23,15 @@
 pitrix/
 ├── src/
 │   ├── adapter/          # Storage backends (local-fs.ts, restate)
-│   ├── core/             # System prompt loader, types, roles, time utilities
-│   ├── prompts/          # Role prompts as markdown files (coordinator, builder, reviewer, etc.)
+│   ├── core/             # System prompt loader, types, roles, sit-rep policy, time utilities
+│   ├── prompts/          # Role prompts as markdown files (coordinator, crew roles, papercuts)
+│   ├── runtime/          # Runtime detection (PITRIX_RUNTIME → herdr | none)
 │   ├── tools/            # Pitrix tools (send, wait, status, list, journal, suspend, resume, purge, spawn, cleanup-panes, pane-read)
 │   ├── restate/          # Restate backend adapter + service
 │   ├── commands.ts       # Slash commands (/pitrix-status, /pitrix-journal, etc.)
 │   ├── inbox.ts          # Envelope delivery, barriers, obligations, injection gate
 │   ├── index.ts          # Extension entry point (registers all tools/commands)
-│   ├── journal.ts        # Auto-journaling with compaction (turn/done/off modes, default done)
+│   ├── journal.ts        # Read-only archive helper for pre-papercut work journals
 │   ├── lifecycle.ts      # Pitrix lifecycle (startup, footer, widget, state machine, auto-purge)
 │   └── state.ts          # Pitrix state management, heartbeats, watcher
 ├── bin/
@@ -43,7 +44,7 @@ pitrix/
 │   ├── prompts/          # Sample prompt overrides
 │   └── two-teams.sh      # Multi-team setup script
 ├── test/
-│   ├── unit.test.ts      # ~196 unit tests
+│   ├── unit.test.ts      # ~241 unit tests
 │   ├── e2e.test.ts       # ~10 end-to-end tests (real model calls)
 │   └── e2e-restate.test.ts # Restate backend tests
 ├── integrations/         # Integration helpers
@@ -63,9 +64,11 @@ pitrix/
 | `src/core/system-prompt.ts` | Prompt loader — reads from `src/prompts/`, adds dynamic context (pitrixId, role) |
 | `src/inbox.ts`              | Envelope delivery, barrier resolution, obligation tracking                       |
 | `src/lifecycle.ts`          | Pitrix startup, state machine, footer rendering, widget injection                |
-| `src/state.ts`              | Pitrix state persistence, heartbeats, journal storage                            |
+| `src/state.ts`              | Pitrix state persistence, heartbeats                                             |
 | `src/commands.ts`           | Slash command handlers                                                           |
-| `src/journal.ts`            | Auto-journaling, compaction logic                                                |
+| `src/journal.ts`            | Read-only archive helper for pre-papercut work journals                          |
+| `src/core/sitrep.ts`        | Pure sit-rep policy: gate on in-flight coordination, stop when nothing changes   |
+| `src/runtime/detect.ts`     | Pure runtime selector (`PITRIX_RUNTIME` → herdr / none)                          |
 | `src/adapter/local-fs.ts`   | Local filesystem storage backend                                                 |
 
 ## Development Commands
@@ -79,7 +82,8 @@ npx tsc --noEmit              # TypeScript type check (no output = clean)
 ### Testing
 
 ```bash
-npm run test:unit             # ~196 unit tests (fast, deterministic, no API cost)
+npm run test:unit             # ~241 unit tests (fast, deterministic, no API cost)
+npm run test:mcp              # 17 MCP server tests (spawns bin/postbox-mcp.mjs)
 npm run test:e2e              # ~10 E2E tests (real model calls, 5-25s each)
 npm run test:e2e:restate      # ~6 Restate tests (needs Docker)
 npm test                      # Run all tests (unit + e2e)
@@ -166,13 +170,14 @@ npm run mcp                   # Start MCP server
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/prompts/coordinator.md` | Coordinator rules + full herdr reference — **the prompt agents see at startup**                                                                                 |
 | `src/prompts/worker-base.md` | Shared worker communication contract — all workers inherit this                                                                                                 |
-| `src/prompts/<role>.md`      | Role-specific prompts (builder, reviewer, explorer, tester, designer, bug-hunter, scout, planner)                                                               |
+| `src/prompts/<role>.md`      | Role-specific prompts (tank, trinity, neo, dozer, switch, cypher, oracle, link, keymaker, merovingian)                                                          |
 | `src/core/system-prompt.ts`  | Prompt loader — reads markdown files, adds dynamic context, handles overrides                                                                                   |
 | `src/inbox.ts`               | Envelope delivery, barrier resolution, obligation tracking, dead-letter handling. **Injection gate blocks during compaction**                                   |
 | `src/lifecycle.ts`           | Pitrix startup, state machine, footer rendering, widget injection. **Auto-purges stale threads on coordinator startup. Footer shows model, ctx usage, io, t/s** |
-| `src/state.ts`               | Pitrix state persistence, heartbeats, journal storage. **Heartbeat re-attempts inbox drain**                                                                    |
-| `src/commands.ts`            | Slash command handlers (status, journal, send, models, suspend, resume)                                                                                         |
-| `src/journal.ts`             | Auto-journaling, compaction logic, duplicate suppression. **Fires at turn_end or agent_end depending on mode**                                                  |
+| `src/state.ts`               | Pitrix state persistence, heartbeats. **Heartbeat re-attempts inbox drain**                                                                                     |
+| `src/commands.ts`            | Slash command handlers (status, papercuts, send, models, suspend, resume)                                                                                       |
+| `src/journal.ts`             | Read-only archive helper — old per-pitrix work journals are readable, never written                                                                             |
+| `src/tools/journal.ts`       | `pitrix_journal` — papercut report/list/archive over `.pitrix/issues.md`                                                                                        |
 | `src/tools/spawn.ts`         | spawn_worker tool — splits pane, launches pi, waits for idle. **Reuses dead panes, validates role, multi-tab via `tab` param, returns `tab_full` signal**       |
 | `src/tools/tab-create.ts`    | pitrix_tab_create tool — opens new Herdr tab in current workspace. **Coordinator-only, returns tab_id + root_pane_id**                                          |
 | `src/tools/tab-close.ts`     | pitrix_tab_close tool — closes empty/stale Herdr tab. **Refuses coordinator tab, protects working panes, force=true for idle**                                  |

@@ -15,6 +15,7 @@ import process from "node:process";
 import readline from "node:readline";
 import { setInterval, clearInterval } from "node:timers";
 import { setTimeout as delay } from "node:timers/promises";
+import { formatIssues, issueSummary, readIssues, reportIssue } from "./issue-journal.mjs";
 
 const STALE_MS = 60_000; // §8.2 liveness rule
 const HEARTBEAT_MS = 20_000; // matches core/types.ts HEARTBEAT_MS
@@ -419,17 +420,7 @@ function toolPitrixStatus() {
   for (const o of state.owed) {
     lines.push(`  you owe a reply to ${o.from} for #${o.id} — reply with re="${o.id}"`);
   }
-  try {
-    const journal = fs.readFileSync(path.join(THREAD_DIR, "journal.md"), "utf8").trim();
-    const entries = journal.split(/\n(?=<!--)/).filter(Boolean);
-    const last = entries[entries.length - 1];
-    if (last) {
-      lines.push("", "Last journal entry:");
-      for (const l of last.trim().split("\n")) lines.push("  " + l);
-    }
-  } catch {
-    // no journal yet
-  }
+  lines.push("", `${issueSummary(WORKSPACE)} (pitrix_journal to view).`);
   return textResult(lines.join("\n"));
 }
 
@@ -456,20 +447,50 @@ function toolPitrixList() {
   return textResult(lines.join("\n"));
 }
 
-function toolPitrixJournal(params) {
-  const id = params?.id;
-  if (!id || typeof id !== "string") return errorResult('pitrix_journal: "id" is required');
-  const dir = pitrixDirOf(id);
-  if (!fs.existsSync(statePathOf(dir)))
-    return errorResult(`pitrix_journal: unknown pitrix "${id}"`);
-  let content = "";
-  try {
-    content = fs.readFileSync(path.join(dir, "journal.md"), "utf8").trim();
-  } catch {
-    content = "";
+async function toolPitrixJournal(params) {
+  const action = params?.action ?? (params?.id ? "archive" : "list");
+
+  if (action === "report") {
+    const { title, area, problem, impact, workaround, help } = params ?? {};
+    if (!title || !area || !problem || !impact) {
+      return errorResult("pitrix_journal: reporting requires title, area, problem, and impact");
+    }
+    const result = await reportIssue(
+      WORKSPACE,
+      { title, area, problem, impact, workaround, help },
+      `mcp · ${THREAD_ID}`,
+    );
+    return textResult(
+      `${result.repeated ? "Recorded repeat of" : "Reported"} ${result.id} in the shared papercut journal.`,
+    );
   }
-  if (!content) return textResult("(no journal)");
-  return textResult(content);
+
+  if (action === "archive") {
+    const id = params?.id;
+    if (!id || typeof id !== "string") return errorResult('pitrix_journal: "id" is required');
+    const dir = pitrixDirOf(id);
+    if (!fs.existsSync(statePathOf(dir)))
+      return errorResult(`pitrix_journal: unknown pitrix "${id}"`);
+    let content = "";
+    try {
+      content = fs.readFileSync(path.join(dir, "journal.md"), "utf8").trim();
+    } catch {
+      content = "";
+    }
+    if (!content) return textResult("(no archived work journal)");
+    return textResult(content);
+  }
+
+  if (action !== "list") {
+    return errorResult("pitrix_journal: action must be list, report, or archive");
+  }
+  const issues = readIssues(WORKSPACE);
+  return textResult(
+    formatIssues(issues, {
+      status: params?.status ?? "open",
+      compact: params?.compact !== false,
+    }),
+  );
 }
 
 const TOOLS = [
@@ -545,7 +566,7 @@ const TOOLS = [
     description:
       "This pitrix's own coordination state: obligations (messages you sent that expect a reply, " +
       "still open), owed replies (messages sent to you that expect a reply, not yet answered), and " +
-      "the last journal entry if one exists.",
+      "the open papercut count.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -559,12 +580,31 @@ const TOOLS = [
   {
     name: "pitrix_journal",
     description:
-      "Read a pitrix's journal — an append-only history stream it writes about itself. Works on " +
-      "any pitrix id, including your own.",
+      "Report or list tool, harness, and setup friction in the shared .pitrix/issues.md papercut " +
+      "journal. Default: list open issues. Report only actionable friction you actually hit, with " +
+      "evidence and impact; never include credentials or loot, and write nothing for a clean run. " +
+      "Only the operator marks issues solved. action=archive reads a pitrix's legacy work journal.",
     inputSchema: {
       type: "object",
-      properties: { id: { type: "string", description: "Pitrix id whose journal to read." } },
-      required: ["id"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "report", "archive"],
+          description: "Default: list (or archive when id is given).",
+        },
+        id: { type: "string", description: "Pitrix id whose legacy work journal to read." },
+        status: { type: "string", enum: ["open", "solved", "all"] },
+        title: { type: "string", description: "Report: short stable title." },
+        area: {
+          type: "string",
+          description: "Report: affected tool, harness, or setup component.",
+        },
+        problem: { type: "string", description: "Report: observed failure with evidence." },
+        impact: { type: "string", description: "Report: why it mattered or what it blocked." },
+        workaround: { type: "string" },
+        help: { type: "string", description: "Report: specific operator help needed." },
+        compact: { type: "boolean", description: "One-line summaries by default." },
+      },
     },
   },
 ];

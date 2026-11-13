@@ -20,11 +20,89 @@ function findProjectRoot(): string {
 
 interface StateFile {
   id: string;
+  /** Writer process. Older state files may omit it. */
+  pid?: number;
   status: "running" | "stopped";
   state: string;
   lastSeen: string;
   obligations: unknown[];
   owed: unknown[];
+}
+
+export interface PurgeCleanup {
+  clearedObligations: string[];
+  clearedOwed: string[];
+  updatedBarriers: string[];
+  cancelledBarriers: string[];
+}
+
+function emptyPurgeCleanup(): PurgeCleanup {
+  return {
+    clearedObligations: [],
+    clearedOwed: [],
+    updatedBarriers: [],
+    cancelledBarriers: [],
+  };
+}
+
+type LedgerStore = Pick<PitrixStore, "obligations" | "owed" | "barriers">;
+
+/** Pitrix ids this coordinator still has open ledger references to: anyone it
+ *  owes a reply (obligations it sent) or who owes it a reply (owed). Purging
+ *  such a directory leaves the ledger pointing at data that no longer exists,
+ *  so a plain purge skips them; force=true purges and reconciles instead. */
+export function referencedPitrixIds(store: LedgerStore): Set<string> {
+  return new Set([
+    ...store.obligations.map(obligation => obligation.to),
+    ...store.owed.map(owed => owed.from),
+  ]);
+}
+
+/** Remove this pitrix's local ledger references to workers that were purged
+ *  (force=true). Without this the coordinator keeps waiting on replies that
+ *  can never arrive: the obligation outlives the worker's data directory. */
+export function reconcilePurgedPitrixes(
+  store: LedgerStore,
+  purgedIds: readonly string[],
+): PurgeCleanup {
+  const purged = new Set(purgedIds);
+  const clearedObligations = store.obligations
+    .filter(obligation => purged.has(obligation.to))
+    .map(obligation => obligation.id);
+  const clearedObligationIds = new Set(clearedObligations);
+  const clearedOwed = store.owed.filter(owed => purged.has(owed.from)).map(owed => owed.id);
+
+  if (clearedObligations.length > 0) {
+    store.obligations = store.obligations.filter(obligation => !purged.has(obligation.to));
+  }
+  if (clearedOwed.length > 0) {
+    store.owed = store.owed.filter(owed => !purged.has(owed.from));
+  }
+
+  const updatedBarriers: string[] = [];
+  const cancelledBarriers: string[] = [];
+  const liveBarriers: typeof store.barriers = [];
+  for (const barrier of store.barriers) {
+    const pending = barrier.pending.filter(id => !clearedObligationIds.has(id));
+    if (pending.length === barrier.pending.length) {
+      liveBarriers.push(barrier);
+      continue;
+    }
+    if (pending.length === 0) {
+      cancelledBarriers.push(barrier.id);
+      continue;
+    }
+    updatedBarriers.push(barrier.id);
+    liveBarriers.push({ ...barrier, pending });
+  }
+  store.barriers = liveBarriers;
+
+  return {
+    clearedObligations,
+    clearedOwed,
+    updatedBarriers,
+    cancelledBarriers,
+  };
 }
 
 function readStateJson(dirPath: string): StateFile | null {
@@ -38,7 +116,28 @@ function readStateJson(dirPath: string): StateFile | null {
 }
 
 function isStale(s: StateFile): boolean {
-  return s.status === "stopped" || Date.now() - new Date(s.lastSeen).getTime() > STALE_MS;
+  if (s.status === "stopped") return true;
+  // A "running" pitrix whose writer process is gone can never heartbeat
+  // again, so waiting out STALE_MS only protects dead data. This is what
+  // makes a pane-closed worker purgeable immediately after its pane is
+  // closed instead of being skipped as "active (running)" for another
+  // minute of phantom liveness. PID reuse can only keep a truly-dead thread
+  // unpurged (matches the same check in state.ts), never purge a live one.
+  if (typeof s.pid === "number" && !isPidAlive(s.pid)) return true;
+  return Date.now() - new Date(s.lastSeen).getTime() > STALE_MS;
+}
+
+/** Check if a PID is alive (same logic as state.ts). */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: unknown) {
+    if (e instanceof Error && (e as NodeJS.ErrnoException).code === "ESRCH") {
+      return false;
+    }
+    return true; // EPERM or other — process exists
+  }
 }
 
 function effectiveStatus(s: StateFile): string {
@@ -52,6 +151,7 @@ export function purgeStalePcodes(
   root: string,
   currentThreadId: string | undefined,
   force: boolean,
+  protectedIds: ReadonlySet<string> = new Set(),
 ): { purged: string[]; skipped: { id: string; reason: string }[]; count: number } {
   const threadsDir = join(root, ".pitrix", "pitrixes");
 
@@ -88,6 +188,11 @@ export function purgeStalePcodes(
       continue;
     }
 
+    if (!force && protectedIds.has(id)) {
+      skipped.push({ id, reason: "referenced by current pitrix" });
+      continue;
+    }
+
     const hasDebts = (state.obligations?.length ?? 0) > 0 || (state.owed?.length ?? 0) > 0;
     if (hasDebts && !force) {
       skipped.push({
@@ -113,13 +218,14 @@ export function registerPurgeTool(pi: ExtensionAPI, store: PitrixStore) {
     name: "pitrix_purge",
     label: "Pitrix Purge",
     description:
-      "Delete stale/dead pitrix data directories. Only removes threads with status 'stopped' or stale lastSeen (>60s) and no pending debts. Safe to run at end of session.",
-    promptSnippet: "Delete stale/dead pitrix data directories (safe to run at end of session).",
+      "Delete stale/dead pitrix data directories. Default skips threads with pending local debts or references from this pitrix. force=true deletes them and reconciles this pitrix's obligations, owed replies, and barriers.",
+    promptSnippet:
+      "Delete stale/dead pitrix data; force=true forgets purged workers in coordinator ledgers.",
     parameters: Type.Object({
       force: Type.Optional(
         Type.Boolean({
           description:
-            "If true, also delete threads with pending obligations or owed replies (default: false)",
+            "If true, delete threads with pending debts and reconcile their coordinator ledger references (default: false)",
         }),
       ),
     }),
@@ -133,16 +239,31 @@ export function registerPurgeTool(pi: ExtensionAPI, store: PitrixStore) {
 
       const currentThreadId = pi.getFlag("pitrix-id") as string | undefined;
       const root = findProjectRoot();
-      const result = purgeStalePcodes(root, currentThreadId, params.force ?? false);
+      const force = params.force ?? false;
+      const result = purgeStalePcodes(
+        root,
+        currentThreadId,
+        force,
+        force ? new Set() : referencedPitrixIds(store),
+      );
+      const cleanup = force ? reconcilePurgedPitrixes(store, result.purged) : emptyPurgeCleanup();
+      if (
+        cleanup.clearedObligations.length > 0 ||
+        cleanup.clearedOwed.length > 0 ||
+        cleanup.updatedBarriers.length > 0 ||
+        cleanup.cancelledBarriers.length > 0
+      ) {
+        await store.persist();
+      }
 
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ ok: true, ...result }),
+            text: JSON.stringify({ ok: true, ...result, cleanup }),
           },
         ],
-        details: { ok: true, ...result },
+        details: { ok: true, ...result, cleanup },
       };
     },
   });

@@ -53,10 +53,62 @@ export function effectiveAgentStatus(
   }
 }
 
-/** Herdr pane IDs are workspace-local opaque IDs such as w1:p2. Keep shell
- *  arguments constrained even though Herdr normally generates this format. */
+/** Tabs whose label says "don't close" are user-owned — never touch.
+ *  Matches don't close / dont close / do not close (case- and
+ *  apostrophe-insensitive, substring match so "don't close — frontend"
+ *  and "dont-close-backend" both count). Coordinator can never create
+ *  these via pitrix_tab_create (it rejects spaces/apostrophes), so any
+ *  match is unambiguously the user's own tab. */
+export function isProtectedTabLabel(label: string | undefined | null): boolean {
+  if (!label) return false;
+  const normalized = label
+    .toLowerCase()
+    .replace(/[\u2019\u2018`\u00b4]/g, "'")
+    .replace(/[^a-z0-9' ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+  return (
+    normalized.includes("don't close") ||
+    normalized.includes("dont close") ||
+    normalized.includes("do not close")
+  );
+}
+
+/** Build tab_id → label map from a snapshot `tabs` array. */
+export function tabLabelMap(tabs: Array<Record<string, unknown>> | undefined): Map<string, string> {
+  const m = new Map<string, string>();
+  if (!tabs) return m;
+  for (const t of tabs) {
+    const id = t.tab_id as string;
+    if (!id) continue;
+    m.set(id, (t.label as string) || "");
+  }
+  return m;
+}
+
+/** Herdr resource IDs are workspace-local opaque IDs such as w1:p2 or
+ *  w1:t2. Keep shell arguments constrained even though Herdr normally
+ *  generates this format. */
 export function isValidPaneId(paneId: string): boolean {
   return /^[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/.test(paneId);
+}
+
+/** Check that a Herdr pane/tab ID belongs to current workspace. IDs are
+ *  opaque to callers, but Herdr's public format keeps workspace prefix. */
+export function belongsToWorkspace(resourceId: string, workspaceId: string): boolean {
+  return resourceId.startsWith(`${workspaceId}:`);
+}
+
+/** Extract pane info from Herdr's JSON-RPC response. Current Herdr wraps it
+ *  as `{ result: { pane: ... } }`; accept direct pane payloads too. */
+export function extractPaneInfo(result: Record<string, unknown>): Record<string, unknown> | null {
+  const payload = result.result;
+  if (!payload || typeof payload !== "object") return null;
+  const record = payload as Record<string, unknown>;
+  const pane = record.pane;
+  if (pane && typeof pane === "object") return pane as Record<string, unknown>;
+  return typeof record.pane_id === "string" ? record : null;
 }
 
 /** Shell-quote a value for safe inclusion in a herdr CLI argument. Single-quote

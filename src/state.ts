@@ -5,11 +5,9 @@ import * as path from "node:path";
 import type { PitrixStore, PitrixState, PitrixSummary, StateFile } from "./core/types";
 import { HEARTBEAT_MS, CLIENT_CAPABILITIES } from "./core/types";
 import { nowIso } from "./core/time";
-import { forkJournalEntry, compactJournal as compactJournalFn } from "./journal";
 import { detectWorkerRole, roleEmoji, normalizePitrixId } from "./core/roles";
 import type { PitrixAdapter } from "./adapter/types";
 import { createLocalFsAdapter } from "./adapter/local-fs";
-import { loadModelsJson } from "./tools/spawn";
 
 /** The PitrixStore: this pitrix's identity and mutable coordination state,
  *  restored from the storage adapter at init, persisted on every change, kept
@@ -68,9 +66,7 @@ export function createPitrixStore(
     barriers: [],
     owedNudgePending: false,
     owedSilentStreak: 0,
-    lastJournalSignature: null,
-    lastJournalAt: 0,
-    journalDebt: false,
+    settled: [],
 
     // --- operations ---
 
@@ -179,8 +175,6 @@ export function createPitrixStore(
             keymaker: "deepseek/deepseek-v4-flash",
             merovingian: "deepseek/deepseek-v4-flash",
             default: "deepseek/deepseek-v4-flash",
-            journal: "deepseek/deepseek-v4-flash",
-            "journal-cadence": "done",
           };
           fs.writeFileSync(modelsPath, JSON.stringify(defaultModels, null, 2) + "\n");
         }
@@ -199,6 +193,7 @@ export function createPitrixStore(
         store.obligations = s.obligations ?? [];
         store.owed = s.owed ?? [];
         store.barriers = s.barriers ?? [];
+        store.settled = s.settled ?? [];
         store.state =
           s.state === "done" || s.state === "stopped"
             ? "idle"
@@ -351,22 +346,12 @@ export function createPitrixStore(
     },
 
     async readJournal(pitrixId: string): Promise<string | undefined> {
-      // The journal channel is an optional backend extension (§5) —
-      // undefined on backends without it.
+      // Read-only from here on: the work journal was replaced by the shared
+      // papercut journal (.pitrix/issues.md). The channel stays because
+      // `pitrix_journal(action="archive")` reads journals written before the
+      // switch — and the journal channel is an optional backend extension
+      // (§5), so it is undefined on backends without it.
       return store.adapter.readJournal?.(pitrixId);
-    },
-
-    forkJournal(sessionFile: string) {
-      const flag = pi.getFlag("pitrix-journal-model");
-      const m = (typeof flag === "string" && flag) || loadModelsJson()["journal"] || undefined;
-      forkJournalEntry(store, sessionFile, m);
-    },
-
-    compactJournal(sessionFile: string) {
-      if (!store.sessionFile) return;
-      const flag = pi.getFlag("pitrix-journal-model");
-      const m = (typeof flag === "string" && flag) || loadModelsJson()["journal"] || undefined;
-      compactJournalFn(store, sessionFile, m);
     },
 
     startHeartbeat(onTick?: () => void | Promise<void>) {

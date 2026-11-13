@@ -1,13 +1,17 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execSync } from "child_process";
-import { err, extractRole, isValidPaneId, effectiveAgentStatus } from "./shared";
+import {
+  belongsToWorkspace,
+  err,
+  extractPaneInfo,
+  extractRole,
+  isProtectedTabLabel,
+  isValidPaneId,
+  effectiveAgentStatus,
+} from "./shared";
+import { isWorkerRoleLabel } from "../core/roles";
 import type { PitrixStore } from "../core/types";
-
-/** Worker role labels to clean up (case-insensitive, emoji prefix stripped).
- *  Matches base role and suffixed variants (worker, worker-1, builder-2, etc.). */
-const WORKER_ROLE_PATTERN =
-  /^(builder|reviewer|tester|worker|scout|bug-hunter|designer|planner|runner|explorer)(-[0-9]+)?$/i;
 
 function herdr(args: string): string {
   return execSync(`herdr ${args}`, { encoding: "utf-8", timeout: 15_000 });
@@ -54,13 +58,17 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
     }),
     async execute(_id, params, _signal, _onUpdate, _ctx) {
       if (store.role !== "coordinator") {
-        return err("pitrix_cleanup_panes is coordinator-only — report pane problems to your coordinator.");
+        return err(
+          "pitrix_cleanup_panes is coordinator-only — report pane problems to your coordinator.",
+        );
       }
 
       const workspaceId = process.env.HERDR_WORKSPACE_ID;
 
       if (!workspaceId) {
-        return err("HERDR_WORKSPACE_ID not set — pitrix_cleanup_panes only works inside Herdr panes.");
+        return err(
+          "HERDR_WORKSPACE_ID not set — pitrix_cleanup_panes only works inside Herdr panes.",
+        );
       }
 
       const currentPaneId = process.env.HERDR_PANE_ID || "";
@@ -71,6 +79,11 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
           const targetId = params.pane_id.trim();
           if (!isValidPaneId(targetId)) {
             return err(`Invalid pane_id "${targetId}" — expected Herdr format like w1:p2.`);
+          }
+          if (!belongsToWorkspace(targetId, workspaceId)) {
+            return err(
+              `pane_id ${targetId} is outside current Herdr workspace ${workspaceId}. Use an exact pane ID from pitrix_panes().`,
+            );
           }
 
           // Safety: never close our own pane
@@ -84,7 +97,7 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
           let paneInfo: Record<string, unknown> | null = null;
           try {
             const result = herdrJson(`pane get ${targetId}`);
-            paneInfo = (result.result as Record<string, unknown> | undefined) || null;
+            paneInfo = extractPaneInfo(result);
           } catch {
             // pane get may fail if pane doesn't exist
           }
@@ -93,6 +106,34 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
             return err(
               `Pane ${targetId} not found — it may already be closed. Run pitrix_panes() to see current panes.`,
             );
+          }
+
+          if (paneInfo.workspace_id !== workspaceId) {
+            return err(
+              `Pane ${targetId} is outside current Herdr workspace ${workspaceId} — refusing to close it.`,
+            );
+          }
+
+          // Never touch panes inside user-owned tabs (e.g. "don't close —
+          // frontend"). Those tabs are off-limits even for targeted closes.
+          const paneTabId = (paneInfo.tab_id as string) || "";
+          if (paneTabId) {
+            try {
+              const tabResult = herdrJson(`tab get ${paneTabId}`);
+              const tabPayload = (tabResult.result as Record<string, unknown> | undefined) || {};
+              const tab =
+                (tabPayload.tab as Record<string, unknown> | undefined) ||
+                (typeof tabPayload.tab_id === "string" ? tabPayload : undefined);
+              const tabLabel = (tab?.label as string) || "";
+              if (isProtectedTabLabel(tabLabel)) {
+                return err(
+                  `Pane ${targetId} is in user-owned tab "${tabLabel}" ("don't close") — refusing to close. That tab is off-limits.`,
+                );
+              }
+            } catch {
+              // Can't verify tab label — fail open so an explicit targeted
+              // close isn't blocked by a herdr hiccup.
+            }
           }
 
           const label = (paneInfo.label as string) || "";
@@ -181,6 +222,23 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
         const toClose: string[] = [];
         const skipped: string[] = [];
 
+        // User-owned tabs (e.g. "don't close — frontend") are off-limits:
+        // never bulk-close panes inside them. Labels come from tab list.
+        const protectedTabIds = new Set<string>();
+        try {
+          const tabResult = herdrJson(`tab list --workspace ${workspaceId}`);
+          const tabPayload = (tabResult.result as Record<string, unknown> | undefined) || {};
+          const tabs = (tabPayload.tabs as Record<string, unknown>[] | undefined) || [];
+          for (const t of tabs) {
+            const id = t.tab_id as string;
+            if (!id) continue;
+            if (isProtectedTabLabel((t.label as string) || "")) protectedTabIds.add(id);
+          }
+        } catch {
+          // Can't verify tab labels — fail open so bulk cleanup isn't
+          // blocked by a herdr hiccup; targeted + spawn guards still hold.
+        }
+
         for (const pane of panes) {
           const label = (pane.label as string) || "";
           const herdrStatus = (pane.agent_status as string) || "unknown";
@@ -196,9 +254,13 @@ export function registerCleanupPanesTool(pi: ExtensionAPI, store: PitrixStore) {
             continue;
           }
 
+          // Never bulk-close panes inside user-owned tabs.
+          const paneTabId = (pane.tab_id as string) || "";
+          if (paneTabId && protectedTabIds.has(paneTabId)) continue;
+
           const role = extractRole(label);
-          if (!WORKER_ROLE_PATTERN.test(role)) {
-            continue; // Not a worker role
+          if (!isWorkerRoleLabel(role)) {
+            continue; // Not a crew role
           }
 
           // Working and blocked panes are always protected. Blocked workers

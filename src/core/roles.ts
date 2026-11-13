@@ -15,6 +15,22 @@ export const WORKER_ROLES = [
   "merovingian",
 ] as const;
 
+/** Roles that pipe/cleanup tooling may treat as a crew pane: the crew roles
+ *  plus a generic `worker` fallback, each optionally suffixed (`tank-1`).
+ *  Kept next to WORKER_ROLES so a role rename cannot leave pane cleanup
+ *  matching a vocabulary nobody uses — it did: this pattern still listed the
+ *  picode dev roles (builder, reviewer, scout…) after the Matrix reskin, so
+ *  bulk cleanup silently matched nothing. */
+export const WORKER_ROLE_LABEL_PATTERN = new RegExp(
+  `^(${["worker", ...WORKER_ROLES].join("|")})(-[0-9]+)?$`,
+  "i",
+);
+
+/** True when a pane label's role is a crew role this build knows. */
+export function isWorkerRoleLabel(role: string): boolean {
+  return WORKER_ROLE_LABEL_PATTERN.test(role);
+}
+
 /** Coordinator aliases — Matrix character names that mean "coordinator".
  *  "morpheus" is the canonical Matrix name; "coordinator" kept for
  *  compatibility with the picode lineage. Both resolve to the same role. */
@@ -73,6 +89,7 @@ export function detectWorkerRole(id: string): string {
 
 export const ROLE_EMOJI: Record<string, string> = {
   coordinator: "🟢", // Morpheus — green pill
+  morpheus: "🟢", // coordinator alias — never render a blank badge
   tank: "🛰️", // Operator — maps the Matrix
   trinity: "🖤", // Web infiltration
   neo: "💊", // The One — exploitation

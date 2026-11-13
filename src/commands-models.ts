@@ -30,32 +30,41 @@ type AvailableModel = ReturnType<ExtensionCommandContext["modelRegistry"]["getAv
 
 /** Roles shown in the selector, in display order. Coordinator is excluded —
  *  its model comes from the --model flag, not models.json. "default" is the
- *  fallback resolveModel() uses when no role-specific entry exists. */
+ *  fallback resolveModel() uses when no role-specific entry exists. This list
+ *  must track core/roles.ts: it still offered picode's dev roles (builder,
+ *  reviewer, scout…) after the Matrix reskin, so /pitrix-models configured
+ *  roles no crew ever ran as. */
 const ROLE_DISPLAY_ORDER = [
   "default",
-  "journal",
-  "builder",
-  "reviewer",
-  "tester",
-  "scout",
-  "designer",
-  "bug-hunter",
-  "planner",
-  "runner",
+  "tank",
+  "trinity",
+  "neo",
+  "dozer",
+  "switch",
+  "cypher",
+  "oracle",
+  "link",
+  "keymaker",
+  "merovingian",
+  "worker",
 ] as const;
 
 /** Keys in models.json that are not role assignments and must be preserved
- *  across writes. Currently just "theme" (used by spawn.ts:resolveTheme). */
+ *  across writes. "theme" is read by spawn.ts:resolveTheme. */
 const NON_ROLE_KEYS = new Set(["theme", "coordinator"]);
+
+/** Retired keys from the automatic work journal. They may still sit in an
+ *  existing models.json; the selector must not offer them as roles now that
+ *  journaling is gone (the papercut journal makes no model calls). */
+const RETIRED_KEY = /^journal(-|$)/;
 
 /** Sentinel values used as SelectItem.value for special list entries.
  *  Prefixed with "\x00" so they can never collide with a real role or
- *  model ID (which are alphanumeric + slash/hyphen). */
+ *  model ID (which is alphanumeric + slash/hyphen). */
 const DONE_SENTINEL = "\x00done";
 const RESET_SENTINEL = "\x00reset";
 const CLEAR_SENTINEL = "\x00clear";
 const BACK_SENTINEL = "\x00back";
-const CADENCE_SENTINEL = "\x00cadence";
 
 // ── Pure helpers (unit-testable) ────────────────────────────────────
 
@@ -102,27 +111,17 @@ export function buildRoleItems(config: Record<string, string>): SelectItem[] {
   const addRole = (role: string) => {
     if (seen.has(role)) return;
     if (NON_ROLE_KEYS.has(role)) return;
+    if (RETIRED_KEY.test(role)) return;
     seen.add(role);
     const model = config[role];
     const label = role;
-    const description =
-      role === "journal" && !model ? "(inherits coordinator model)" : (model ?? "(not set)");
+    const description = model ?? "(not set)";
     items.push({ value: role, label, description });
   };
 
   for (const role of ROLE_DISPLAY_ORDER) addRole(role);
   // Any custom role keys from config not in the standard order
-  for (const key of Object.keys(config)) {
-    if (key.startsWith("journal-")) continue; // handled explicitly as cadence entry
-    addRole(key);
-  }
-
-  // Journal cadence entry (reads/writes "journal-cadence" key in models.json)
-  items.push({
-    value: CADENCE_SENTINEL,
-    label: "(journal cadence)",
-    description: config["journal-cadence"] ?? "done (default)",
-  });
+  for (const key of Object.keys(config)) addRole(key);
 
   // Special entries
   items.push({ value: RESET_SENTINEL, label: "(reset all)", description: "delete models.json" });
@@ -378,31 +377,6 @@ export async function interactiveModelSelector(
       writeModelsConfig(modelsPath, config);
       changed.length = 0;
       changed.push("reset all");
-      continue;
-    }
-
-    if (roleChoice === CADENCE_SENTINEL) {
-      const cadenceItems: SelectItem[] = [
-        { value: "turn", label: "turn", description: "journal every turn (2-min throttle)" },
-        {
-          value: "done",
-          label: "done",
-          description: "journal only at agent_end (one entry per run) (default)",
-        },
-        { value: "off", label: "off", description: "no journaling" },
-        { value: BACK_SENTINEL, label: "(back)", description: "return to role list" },
-      ];
-      const cadenceChoice = await showModelSelector(
-        ctx,
-        cadenceItems,
-        "journal cadence",
-        config["journal-cadence"],
-      );
-      if (cadenceChoice && cadenceChoice !== BACK_SENTINEL) {
-        config["journal-cadence"] = cadenceChoice;
-        writeModelsConfig(modelsPath, config);
-        changed.push(`journal-cadence → ${cadenceChoice}`);
-      }
       continue;
     }
 

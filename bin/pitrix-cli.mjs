@@ -7,6 +7,13 @@ import path from "node:path";
 import crypto from "node:crypto";
 import process from "node:process";
 import { setTimeout } from "node:timers";
+import {
+  formatIssues,
+  issueJournalPath,
+  issueSummary,
+  readIssues,
+  solveIssue,
+} from "./issue-journal.mjs";
 
 const STALE_MS = 60000;
 
@@ -21,7 +28,7 @@ Commands:
     --json                     Print raw JSON array instead of a table
 
   status <id>                Full coordination state of one pitrix: obligations,
-                             owed replies, barriers, pending inbox, last journal entry
+                             owed replies, barriers, pending inbox, open papercut count
     --json                     Print raw state.json + pending inbox as JSON
 
   send <to> <body...>        Send an envelope into a pitrix's inbox
@@ -36,7 +43,11 @@ Commands:
 
   inbox <id>                 Show pending and recent processed messages for a pitrix
 
-  tail <id>                  Follow a pitrix's state/journal/inbox changes live (Ctrl-C to stop)
+  tail <id>                  Follow a pitrix's state/inbox and shared papercut changes
+                             (Ctrl-C to stop)
+
+  journal [open|solved|all|show <issue-id>|solve <issue-id> [note]|status]
+                             View shared papercuts or mark one solved
 
   watch                      Live coordination board: pitrix table, obligations,
                              owed replies, barriers, queued inbox (Ctrl-C to stop)
@@ -332,19 +343,7 @@ function cmdStatus(args) {
   );
   section("Inbox pending", pending, m => formatMsgLine(m, 80));
 
-  try {
-    const journal = fs
-      .readFileSync(path.join(pitrixesDir(args.dir), id, "journal.md"), "utf8")
-      .trim();
-    const entries = journal.split(/\n(?=<!--)/).filter(Boolean);
-    const last = entries[entries.length - 1];
-    if (last) {
-      lines.push("", "Last journal entry:");
-      for (const l of last.trim().split("\n")) lines.push("  " + l);
-    }
-  } catch {
-    // no journal yet
-  }
+  lines.push("", `${issueSummary(args.dir)} (journal to view).`);
   process.stdout.write(lines.join("\n") + "\n");
   return 0;
 }
@@ -504,6 +503,43 @@ function cmdInbox(args) {
   return 0;
 }
 
+async function cmdJournal(args) {
+  const [command = "open", id, ...words] = args._;
+  if (command === "solve") {
+    if (!id) {
+      process.stderr.write("usage: pitrix-cli.mjs journal solve <issue-id> [note]\n");
+      return 1;
+    }
+    const result = await solveIssue(args.dir, id, words.join(" "));
+    process.stdout.write(`${id}: ${result.alreadySolved ? "already solved" : "marked solved"}.\n`);
+    return 0;
+  }
+  const issues = readIssues(args.dir);
+  if (command === "status") {
+    const open = issues.filter(issue => !issue.solved).length;
+    process.stdout.write(
+      `Papercuts: ${open} open, ${issues.length - open} solved.\n${issueJournalPath(args.dir)}\n`,
+    );
+    return 0;
+  }
+  if (command === "show") {
+    if (!id || !issues.some(issue => issue.id === id)) {
+      process.stderr.write("usage: pitrix-cli.mjs journal show <issue-id>\n");
+      return 1;
+    }
+    process.stdout.write(formatIssues(issues, { id, status: "all", compact: false }) + "\n");
+    return 0;
+  }
+  if (!["open", "solved", "all"].includes(command)) {
+    process.stderr.write(
+      "error: journal takes open|solved|all|show <issue-id>|solve <issue-id> [note]|status\n",
+    );
+    return 1;
+  }
+  process.stdout.write(formatIssues(issues, { status: command }) + "\n");
+  return 0;
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -523,9 +559,9 @@ async function cmdTail(args) {
   }
   setupSigintExit();
   const pitrixDir = path.join(pitrixesDir(args.dir), id);
-  const journalFile = path.join(pitrixDir, "journal.md");
+  const journalFile = issueJournalPath(args.dir);
   let lastState = null;
-  let lastJournalLen = -1;
+  let lastJournal = "";
   let seenInbox = new Set();
   let seenProcessed = new Set();
   let notedMissing = false;
@@ -568,14 +604,21 @@ async function cmdTail(args) {
 
     try {
       const content = fs.readFileSync(journalFile, "utf8");
-      if (lastJournalLen === -1) {
-        lastJournalLen = content.length;
-      } else if (content.length > lastJournalLen) {
-        process.stdout.write(content.slice(lastJournalLen));
-        lastJournalLen = content.length;
+      if (content !== lastJournal) {
+        // Existing issues are re-rendered rather than diffed: issue ids are
+        // tiny and a repeat appends to an existing block, which a byte-diff
+        // would print as unreadable fragments.
+        if (lastJournal !== "") {
+          process.stdout.write(
+            "Papercut journal updated:\n" +
+              formatIssues(readIssues(args.dir), { status: "all" }) +
+              "\n",
+          );
+        }
+        lastJournal = content;
       }
     } catch {
-      // journal not present yet
+      // no papercut log yet
     }
 
     for (const sub of ["inbox", path.join("inbox", "processed")]) {
@@ -590,7 +633,7 @@ async function cmdTail(args) {
       for (const f of files) {
         if (seen.has(f)) continue;
         seen.add(f);
-        if (seen.size === files.length && lastJournalLen === -1) continue;
+        if (seen.size === files.length && lastJournal === "") continue;
         const m = readJsonSafe(path.join(dirPath, f));
         if (m) process.stdout.write(`${sub}: ` + formatMsgLine(m, 80) + "\n");
       }
@@ -739,6 +782,8 @@ async function main() {
       return await cmdTail(args);
     case "watch":
       return await cmdWatch(args);
+    case "journal":
+      return await cmdJournal(args);
     case "delete":
       return cmdDelete(args);
     default:

@@ -1,7 +1,14 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execSync } from "child_process";
-import { err, extractRole, effectiveAgentStatus, isValidPaneId } from "./shared";
+import {
+  belongsToWorkspace,
+  err,
+  extractRole,
+  effectiveAgentStatus,
+  isProtectedTabLabel,
+  isValidPaneId,
+} from "./shared";
 import type { PitrixStore } from "../core/types";
 
 function herdr(args: string): string {
@@ -56,6 +63,11 @@ export function registerTabCloseTool(pi: ExtensionAPI, store: PitrixStore) {
       if (!isValidPaneId(tabId)) {
         return err(`Invalid tab_id "${tabId}" — expected Herdr format like w1:t3.`);
       }
+      if (!belongsToWorkspace(tabId, workspaceId)) {
+        return err(
+          `tab_id ${tabId} is outside current Herdr workspace ${workspaceId}. Use an exact tab ID from pitrix_panes().`,
+        );
+      }
 
       // Safety: never close the coordinator's own tab
       const currentTabId = process.env.HERDR_TAB_ID || "";
@@ -63,6 +75,25 @@ export function registerTabCloseTool(pi: ExtensionAPI, store: PitrixStore) {
         return err(
           `tab_id ${tabId} is this coordinator's own tab — refusing to close. Pass a worker tab ID.`,
         );
+      }
+
+      // Never close user-owned tabs (e.g. "don't close — frontend").
+      // Those tabs are off-limits even when empty.
+      try {
+        const tabInfo = herdrJson(`tab get ${tabId}`);
+        const tabPayload = (tabInfo.result as Record<string, unknown> | undefined) || {};
+        const tab =
+          (tabPayload.tab as Record<string, unknown> | undefined) ||
+          (typeof tabPayload.tab_id === "string" ? tabPayload : undefined);
+        const tabLabel = (tab?.label as string) || "";
+        if (isProtectedTabLabel(tabLabel)) {
+          return err(
+            `Tab ${tabId} ("${tabLabel}") is user-owned ("don't close") — refusing to close. That tab is off-limits.`,
+          );
+        }
+      } catch {
+        // Can't verify tab label — fall through to the snapshot check below,
+        // which refuses to close blindly if herdr is unreachable.
       }
 
       // Check panes in this tab for active workers

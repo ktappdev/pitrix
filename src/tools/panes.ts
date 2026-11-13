@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execSync } from "child_process";
-import { err, extractRole, effectiveAgentStatus } from "./shared";
+import { err, extractRole, effectiveAgentStatus, isProtectedTabLabel, tabLabelMap } from "./shared";
 
 /** Statuses that mean the pane is still useful — don't close these. */
 const ACTIVE_STATUSES = new Set(["working", "idle", "done"]);
@@ -36,12 +36,14 @@ export function registerPanesTool(pi: ExtensionAPI) {
     name: "pitrix_panes",
     label: "Pitrix Panes",
     description:
-      "Survey all Herdr panes in the workspace. Shows agent status, position, and role for each pane. Use this to check which workers are idle (reuse them), working (leave alone), or stopped (clean them up). Prefer reusing idle workers over spawning new ones.",
-    promptSnippet: "Survey all Herdr panes: status, position, role (find idle workers to reuse).",
+      "Survey Herdr panes in the current workspace. Shows agent status, position, and role for each pane. Use this to check which workers are idle (reuse them), working (leave alone), or stopped (clean them up). Prefer reusing idle workers over spawning new ones.",
+    promptSnippet:
+      "Survey current-workspace Herdr panes: status, position, role (find idle workers to reuse).",
     parameters: Type.Object({
       workspace: Type.Optional(
         Type.String({
-          description: "Filter to a specific workspace id (e.g. w7). Default: all workspaces.",
+          description:
+            "Compatibility filter. Must exactly match the current workspace id from Herdr; omit it to use the current workspace automatically.",
         }),
       ),
       status: Type.Optional(
@@ -60,6 +62,15 @@ export function registerPanesTool(pi: ExtensionAPI) {
       if (!process.env.HERDR_ENV) {
         return err("HERDR_ENV not set — pitrix_panes only works inside Herdr panes.");
       }
+      const workspaceId = process.env.HERDR_WORKSPACE_ID;
+      if (!workspaceId) {
+        return err("HERDR_WORKSPACE_ID not set — pitrix_panes requires a current workspace.");
+      }
+      if (params.workspace && params.workspace !== workspaceId) {
+        return err(
+          `workspace "${params.workspace}" is outside current Herdr workspace "${workspaceId}". Pitrix pane tools are workspace-locked; omit workspace or use the exact current id.`,
+        );
+      }
 
       try {
         // One call gets everything: panes, layouts, agents, workspaces
@@ -72,6 +83,8 @@ export function registerPanesTool(pi: ExtensionAPI) {
           ((snap.panes as Record<string, unknown>[] | undefined) || []).filter(
             p => (p.agent as string | undefined) !== undefined,
           ) || [];
+
+        const tabLabels = tabLabelMap((snap.tabs as Record<string, unknown>[] | undefined) || []);
 
         const layouts = (snap.layouts as Record<string, unknown>[]) || [];
 
@@ -93,11 +106,8 @@ export function registerPanesTool(pi: ExtensionAPI) {
           }
         }
 
-        // Filter
-        let filtered = panes;
-        if (params.workspace) {
-          filtered = filtered.filter(p => p.workspace_id === params.workspace);
-        }
+        // Always stay inside the coordinator's Herdr workspace.
+        let filtered = panes.filter(p => p.workspace_id === workspaceId);
         if (params.status) {
           filtered = filtered.filter(p => p.agent_status === params.status);
         }
@@ -114,9 +124,17 @@ export function registerPanesTool(pi: ExtensionAPI) {
           const pitrixId = extractRole(label);
           const status = effectiveAgentStatus(herdrStatus, pitrixId);
 
+          // User-owned tabs (e.g. "don't close — frontend") are off-limits:
+          // never suggest reuse or cleanup for panes inside them.
+          const paneTabId = (p.tab_id as string) || "";
+          const paneTabLabel = tabLabels.get(paneTabId) || "";
+          const inProtectedTab = isProtectedTabLabel(paneTabLabel);
+
           // Suggestion for coordinator
           let suggestion: string | undefined;
-          if (ACTIVE_STATUSES.has(status)) {
+          if (inProtectedTab) {
+            suggestion = 'OFF-LIMITS: user-owned tab ("don\'t close") — leave alone';
+          } else if (ACTIVE_STATUSES.has(status)) {
             if (status === "idle" || status === "done") {
               suggestion = "REUSE: idle and available for new work";
             } else {
@@ -180,7 +198,11 @@ export function registerPanesTool(pi: ExtensionAPI) {
           }
 
           for (const [tabId, tabPanes] of tabs) {
-            lines.push(`  Tab ${tabId}`);
+            const headerLabel = tabLabels.get(tabId) || "";
+            const headerProtected = isProtectedTabLabel(headerLabel);
+            lines.push(
+              `  Tab ${tabId}${headerLabel ? ` ("${headerLabel}")` : ""}${headerProtected ? ' — OFF-LIMITS ("don\'t close")' : ""}`,
+            );
             for (const p of tabPanes) {
               const rectStr = p.rect
                 ? ` [${p.rect.x}x${p.rect.y}, ${p.rect.width}x${p.rect.height}]`
@@ -198,11 +220,12 @@ export function registerPanesTool(pi: ExtensionAPI) {
           content: [
             {
               type: "text" as const,
-              text: lines.join("\n") || "(no agent panes found)",
+              text: lines.join("\n") || `Workspace ${workspaceId} — no agent panes found.`,
             },
           ],
           details: {
             ok: true,
+            workspace_id: workspaceId,
             total: summaries.length,
             byStatus: {
               working: workingCount,

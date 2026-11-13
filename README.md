@@ -7,9 +7,9 @@ The point is simple: split a big task across multiple AI threads without any of 
 ## What you get
 
 - A coordinator that delegates work and reads results, without ever writing files itself.
-- Workers that self-label by name (builder-1, explorer-a) and know their role automatically.
+- Workers that self-label by name (tank-1, keymaker-2) and know their role automatically.
 - A single message shape called an envelope, with replies tracked as durable "debts" so nothing falls through the cracks.
-- A live journal per pitrix, auto-summarized so it stays readable.
+- A shared papercut log, so tool and harness friction the crew hits gets reported and fixed instead of worked around silently.
 - A human command line tool to watch, steer, and message any pitrix.
 - A pluggable storage backend: plain files by default, or Restate if you need to wake stopped pitrixes.
 
@@ -31,7 +31,7 @@ You need a few things installed first:
   brew install earendil-works/tap/herdr   # macOS
   ```
   Without Herdr you can still run workers manually in separate terminals. The coordinator just can't auto-spawn panes.
-- **[Hypa](https://github.com/earendil-works/hypa)** (optional) — compression extension that reduces context usage for read, grep, find, and ls operations. Scouts and explorers prefer it automatically when installed, keeping exploration outputs lean and fast.
+- **[Hypa](https://github.com/earendil-works/hypa)** (optional) — compression extension that reduces context usage for read, grep, find, and ls operations. Tank (recon) prefers it automatically when installed, keeping exploration outputs lean and fast.
   ```bash
   pi install git:github.com/earendil-works/hypa@main
   ```
@@ -86,7 +86,7 @@ pitrix tank
 pitrix trinity
 ```
 
-That is the whole setup. Each pitrix figures out its role from its name. A name like `builder-1` or `reviewer-a` becomes the `builder` or `reviewer` role automatically. Any name that does not match a known role becomes a generic worker.
+That is the whole setup. Each pitrix figures out its role from its name. A name like `tank-1` or `keymaker-a` becomes the `tank` or `keymaker` role automatically. Any name that does not match a known role becomes a generic worker.
 
 The extension does nothing unless you pass a name. Without `--pitrix-id` (or the `pitrix` alias), there is no `.pitrix/` directory, no tools, and no prompt changes. It stays completely out of your way.
 
@@ -135,9 +135,9 @@ Messages show up as `[<kind> from <sender> #<id>]`. The kind (request, reply, re
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pitrix_send`       | Send an envelope to one name, `a,b`, `*`, or `role:<role>`. Supports `expects`, `re`, `urgency`, `deliverAfterSeconds`, `wait=true` to arm a barrier inline.                                |
 | `pitrix_wait`       | Wait for all or any of several outstanding replies (a barrier). Accepts `deadlineSeconds` and an optional `message` injected on resolution.                                                 |
-| `pitrix_status`     | Read this pitrix's state, obligations, owed replies, barriers, and journal.                                                                                                                 |
+| `pitrix_status`     | Read this pitrix's state, obligations, owed replies, barriers, and open papercut count.                                                                                                     |
 | `pitrix_list`       | List all known threads in the workspace.                                                                                                                                                    |
-| `pitrix_journal`    | Read another pitrix's journal, filtered by `tail` or `lookbackMinutes`.                                                                                                                     |
+| `pitrix_journal`    | Shared papercut log: `action="report"` files friction, `action="list"` (default) shows open issues, `action="archive"` reads a pre-papercut work journal.                                   |
 | `pitrix_suspend`    | Mark this pitrix On Hold. The inbox queues until resume.                                                                                                                                    |
 | `pitrix_resume`     | Resume from On Hold and drain queued messages.                                                                                                                                              |
 | `pitrix_panes`      | Survey all Herdr panes: status, role, position, reuse/cleanup suggestions. Read-only workspace surveillance.                                                                                |
@@ -150,31 +150,36 @@ Messages show up as `[<kind> from <sender> #<id>]`. The kind (request, reply, re
 
 ## Slash commands for humans
 
-| Command                    | Purpose                                           |
-| -------------------------- | ------------------------------------------------- |
-| `/pitrix-status`           | Show state and the latest journal entry.          |
-| `/pitrix-list`             | List all known threads.                           |
-| `/pitrix-send <to> <body>` | Send a high-urgency note to another pitrix.       |
-| `/pitrix-suspend`          | Mark On Hold.                                     |
-| `/pitrix-resume`           | Resume from On Hold.                              |
-| `/pitrix-models`           | Show, set, or reset per-role worker model config. |
-| `/pitrix-journal`          | View, trim, clear, or compact the journal.        |
+| Command                    | Purpose                                                                    |
+| -------------------------- | -------------------------------------------------------------------------- |
+| `/pitrix-status`           | Show state, obligations, and open papercut count.                          |
+| `/pitrix-list`             | List all known threads.                                                    |
+| `/pitrix-send <to> <body>` | Send a high-urgency note to another pitrix.                                |
+| `/pitrix-suspend`          | Mark On Hold.                                                              |
+| `/pitrix-resume`           | Resume from On Hold.                                                       |
+| `/pitrix-models`           | Show, set, or reset per-role worker model config.                          |
+| `/pitrix-journal`          | Show, inspect, or solve papercuts (`open`, `show PC-001`, `solve PC-001`). |
 
 ## Worker roles
 
 Each pitrix has a role that shapes its system prompt. The role is auto-detected from the name you give it.
 
-| Role                 | Subtype | Description                                                                                                                                 |
-| -------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `coordinator`        | -       | Directs workers, delegates tasks, keeps project context. Cannot write, edit, or run bash. Uses Hypa tools for quick lookups when installed. |
-| `builder`            | Worker  | Implements code changes, edits files, runs type checks.                                                                                     |
-| `reviewer`           | Worker  | Reviews diffs, audits for bugs, security, and quality. Read-only.                                                                           |
-| `scout` / `explorer` | Worker  | Explores the codebase, finds files, answers architecture questions. Read-only. Summarizes findings instead of dumping raw output.           |
-| `bug-hunter`         | Worker  | Hunts bugs by reading code, session entries, and journals. Reports root cause and a suggested fix but does not implement it. Read-only.     |
-| `tester`             | Worker  | Writes and runs tests, reproduces bugs, checks coverage.                                                                                    |
-| `designer`           | Worker  | Designs UI specs for the builder to implement. Read-only.                                                                                   |
+| Role          | Subtype | Description                                                                               |
+| ------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `coordinator` | -       | Directs workers, delegates tasks, keeps project context. Cannot write, edit, or run bash. |
+| `tank`        | Worker  | Operator and recon. Full enumeration of the target surface, no guessing.                  |
+| `trinity`     | Worker  | Web infiltration. Finds and verifies real web vulnerabilities, not false positives.       |
+| `neo`         | Worker  | Exploitation. Turns a verified weakness into access.                                      |
+| `dozer`       | Worker  | Signal interception and traffic analysis.                                                 |
+| `switch`      | Worker  | Authentication bypass and password work.                                                  |
+| `cypher`      | Worker  | Post-exploitation and persistence.                                                        |
+| `oracle`      | Worker  | Active Directory and domain analysis.                                                     |
+| `link`        | Worker  | Infrastructure and systems engineering.                                                   |
+| `keymaker`    | Worker  | Software development — the crew's code specialist.                                        |
+| `merovingian` | Worker  | Reverse engineering and binary analysis.                                                  |
+| `worker`      | Worker  | Generic fallback for any name that matches no crew role.                                  |
 
-Prefix matching means `builder-1`, `builder-a`, `builder_foo`, and `builder.task` all resolve to the `builder` role. Any name that does not match a known role (or prefix) becomes a generic `worker` with base worker rules only.
+Prefix matching means `tank-1`, `tank-a`, `tank_foo`, and `tank.task` all resolve to the `tank` role. Pre-Matrix names still map: `scout`/`explorer` become `tank`, `builder` becomes `keymaker`, and anything else unknown becomes a generic `worker` with base worker rules only.
 
 ### The communication contract
 
@@ -199,27 +204,24 @@ You can pick which LLM model each worker role uses with `.pitrix/models.json`:
 
 ```json
 {
-  "builder": "anthropic/claude-sonnet-4",
-  "reviewer": "anthropic/claude-haiku-4",
-  "explorer": "anthropic/claude-haiku-4",
+  "keymaker": "anthropic/claude-sonnet-4",
+  "tank": "anthropic/claude-haiku-4",
+  "link": "anthropic/claude-haiku-4",
   "default": "anthropic/claude-sonnet-4",
-  "journal": "deepseek/deepseek-v4-flash",
-  "journal-cadence": "done"
+  "theme": "pitrix-matrix"
 }
 ```
 
-- Roles match by prefix, so a `builder` key matches `builder-1` and `builder-a`.
+- Roles match by prefix, so a `tank` key matches `tank-1` and `tank-a`.
 - It falls back to the `default` key, then to pi's default model.
 - The coordinator reads this file on startup and passes the model to each spawned worker.
-- `"journal"` sets the model for journal fork entries. If unset, inherits the pitrix's own model — use a cheap model to avoid quota/balance errors on the coordinator's model.
-- `"journal-cadence"` sets the journal cadence: `"turn"`, `"done"` (default), or `"off"`.
 - You can also manage it through the slash command:
 
-| Command                                            | Effect                                |
-| -------------------------------------------------- | ------------------------------------- |
-| `/pitrix-models`                                   | Show the current config.              |
-| `/pitrix-models builder anthropic/claude-sonnet-4` | Set the model for a role.             |
-| `/pitrix-models --reset`                           | Delete the file and restore defaults. |
+| Command                                             | Effect                                |
+| --------------------------------------------------- | ------------------------------------- |
+| `/pitrix-models`                                    | Show the current config.              |
+| `/pitrix-models keymaker anthropic/claude-sonnet-4` | Set the model for a role.             |
+| `/pitrix-models --reset`                            | Delete the file and restore defaults. |
 
 ## Customizing prompts
 
@@ -231,8 +233,8 @@ Create `.pitrix/prompts/<role>.md` at your project root (the git repo root, or t
 .pitrix/
   prompts/
     coordinator.md   # extends or replaces the coordinator rules
-    builder.md       # extends or replaces the builder rules
-    reviewer.md      # extends or replaces the reviewer rules
+    tank.md          # extends or replaces the tank rules
+    keymaker.md      # extends or replaces the keymaker rules
     worker.md        # catch-all for any generic worker role
 ```
 
@@ -261,25 +263,23 @@ Your custom prompt content here...
 
 Sample overrides to copy live in [`examples/prompts/`](examples/prompts/).
 
-## The journal
+## The papercut journal
 
-Every pitrix keeps a journal: a forked model call that summarizes its state. It runs in the background and does not interrupt the work.
+Work is not journaled automatically. What gets journaled is friction: a tool that was missing, a flag that did not do what the docs said, a harness behaviour that cost the crew time. Every pitrix writes to one shared log at `.pitrix/issues.md`, so a fix lands once for the whole project instead of each worker routing around the same wall.
 
-- **Cadence control.** Default is `done` — one entry per run at agent_end. Set to `turn` for one entry per turn (rate-limited to one per two minutes on same-task turns), or `off` to disable. Configure via `/pitrix-models` → `(journal cadence)`, `--pitrix-journal <turn|done|off>`, or the `"journal-cadence"` key in `.pitrix/models.json`.
-- **Journal model.** The model used for journal forks. Set via `/pitrix-models` → `journal`, `--pitrix-journal-model <model>`, or the `"journal"` key in `.pitrix/models.json`. If unset, inherits the pitrix's own model — which can fail (e.g. 402 balance errors) if that model is out of quota. Fresh installs default to a cheap model (`deepseek/deepseek-v4-flash`).
-- **Compaction.** When the journal passes 200 entries, the oldest ones are summarized into a single block, keeping the most recent 50 verbatim. There is a 24-hour cooldown between compactions.
-- **Duplicate suppression.** An entry is skipped when its Working on or Done line matches the previous one.
+- **Who reports.** Any pitrix, at the end of a work run, via `pitrix_journal(action="report", ...)`. A clean run reports nothing; a blocker escalates to the coordinator immediately instead of being logged mid-task.
+- **What belongs there.** The tool, harness, or setup problem — with the command, the exact error, and the workaround used. Not task progress, not ordinary target bugs, and never secrets, tokens, or hashes.
+- **Repeats.** Reusing an existing issue's title and area records another occurrence instead of opening a duplicate.
+- **Solving.** Agents cannot close an issue. A human does it with `/pitrix-journal solve PC-001 [note]` or `node bin/pitrix-cli.mjs journal solve PC-001 [note]`.
+- **Old work journals.** Threads from before this change keep their `journal.md`. `pitrix_journal(action="archive", id="<pitrix-id>")` still reads one; nothing writes to them any more.
 
-Manage it through the slash command:
-
-| Subcommand                | Effect                                                    |
-| ------------------------- | --------------------------------------------------------- |
-| `/pitrix-journal`         | Show the last 12 entries.                                 |
-| `/pitrix-journal tail N`  | Show the last N entries.                                  |
-| `/pitrix-journal status`  | Entry count, file size, oldest and newest timestamps.     |
-| `/pitrix-journal trim N`  | Keep only the last N entries.                             |
-| `/pitrix-journal clear`   | Delete the journal file.                                  |
-| `/pitrix-journal compact` | Force compaction now, even under the 200-entry threshold. |
+| Command                               | Effect                                            |
+| ------------------------------------- | ------------------------------------------------- |
+| `/pitrix-journal`                     | List open issues.                                 |
+| `/pitrix-journal solved` / `all`      | List solved issues, or every issue.               |
+| `/pitrix-journal show PC-001`         | Full record for one issue.                        |
+| `/pitrix-journal solve PC-001 [note]` | Mark solved, optionally recording the resolution. |
+| `/pitrix-journal status`              | Counts and the log's path.                        |
 
 ## Human monitoring and steering
 
@@ -290,7 +290,8 @@ node bin/pitrix-cli.mjs list                      # table of all threads
 node bin/pitrix-cli.mjs status link               # one pitrix's full coordination state
 node bin/pitrix-cli.mjs status link --json        # same, as machine-readable JSON
 node bin/pitrix-cli.mjs watch                     # live coordination board
-node bin/pitrix-cli.mjs tail link                 # follow one pitrix's state, journal, and messages
+node bin/pitrix-cli.mjs tail link                 # follow one pitrix's state and messages
+node bin/pitrix-cli.mjs journal                   # open papercuts across the workspace
 node bin/pitrix-cli.mjs inbox link                # pending and recent messages
 node bin/pitrix-cli.mjs send link "status?" --expects       # ask, tracked
 node bin/pitrix-cli.mjs send link "looks good" --re link/01ABC…  # reply, settles the debt
@@ -326,7 +327,7 @@ There is also `bin/postbox-hook.mjs`, a Claude Code hook that does push-style de
 
 ## Storage backends
 
-**Local filesystem (default).** Zero dependencies. State lives in `.pitrix/pitrixes/<id>/state.json`, `journal.md`, and `inbox/` (messages are enqueued atomically with a rename, and read in FIFO order thanks to ULID-sorted filenames).
+**Local filesystem (default).** Zero dependencies. State lives in `.pitrix/pitrixes/<id>/state.json` and `inbox/`, with the shared papercut log in `.pitrix/issues.md` (messages are enqueued atomically with a rename, and read in FIFO order thanks to ULID-sorted filenames).
 
 **Restate backend.** A durable backend that can wake a stopped pitrix. A `deliverAfter` envelope coming due for a stopped pitrix causes the companion service to spawn pi back up, because the mailbox and its timer live in Restate rather than in the process that armed it.
 
@@ -371,12 +372,21 @@ Known limitations versus the local backend: `watchInbox` polls every two seconds
 ## CLI flags
 
 - `--pitrix-id <id>`: stable identity for this pitrix, for example `coordinator` or `worker-a`. This is also the opt-in trigger. Omit it and the extension does nothing.
-- `--pitrix-role <role>`: role label, targetable via `pitrix_send to="role:<role>"`. Optional. Auto-detected from the id (exact match or prefix: `builder-1` becomes `builder`).
+- `--pitrix-role <role>`: role label, targetable via `pitrix_send to="role:<role>"`. Optional. Auto-detected from the id (exact match or prefix: `tank-1` becomes `tank`).
 - `--pitrix-parent <id>`: parent pitrix id, the escalation target. Optional. Auto-defaults to `coordinator` for non-coordinator threads.
-- `--pitrix-journal <turn|done|off>`: journal cadence. Default is `done`. Overrides `.pitrix/models.json` `"journal-cadence"` key.
-- `--pitrix-journal-model <model>`: model for the journal fork. Default is the pitrix's own model. Overrides `.pitrix/models.json` `"journal"` key. A pinned model must resolve on the machine the pitrix runs on, or journaling fails loudly on stderr.
+- `--pitrix-journal <turn|done|off>` and `--pitrix-journal-model <model>`: deprecated no-ops, kept so existing launchers keep working. Work journaling was replaced by the shared papercut log.
 - `--pitrix-storage <local|restate>`: storage backend. Default is `local`.
 - `--pitrix-storage-url <url>`: backend connection URL. Ignored by the local backend.
+
+## Environment variables
+
+| Variable                    | Default  | Purpose                                                                                                   |
+| --------------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
+| `PITRIX_RUNTIME`            | `auto`   | `auto` detects Herdr from `HERDR_ENV` + `HERDR_PANE_ID`; `herdr` demands it. Any other value is an error. |
+| `PITRIX_SITREP_INTERVAL_MS` | `600000` | How often an in-flight coordinator re-checks worker health.                                               |
+| `PITRIX_SITREP_MAX_IDLE`    | `3`      | Consecutive unchanged checks before sit-reps pause themselves. `0` polls forever.                         |
+| `PITRIX_THEMES_DIR`         | unset    | Directory holding bundled theme JSON, so a worker launch can pass a theme path instead of a bare name.    |
+| `HERDR_LISTENER_DEBUG`      | unset    | `1` logs the Herdr event listener's socket lifecycle to stdout.                                           |
 
 ## State machine
 
@@ -391,7 +401,7 @@ There is no waiting state. Debts and barriers are durable records rather than st
 
 ## Visual identification
 
-- **Role emoji in the pane label.** Each herdr pane label shows the role with an emoji: `🧭 coordinator`, `🔨 builder`, `🔍 explorer`, `🛡️ reviewer`, `🎨 designer`, `🧪 tester`, `🐛 bug-hunter`, `👷 worker`.
+- **Pitrix badge and role emoji in the pane label.** Each herdr pane label is `📬 pitrix <emoji> <role>`, so a pitrix pane is distinguishable from a plain pi pane at a glance: `📬 pitrix 🟢 coordinator`, `📬 pitrix 🛰️ tank`, `📬 pitrix 🔑 keymaker`, `📬 pitrix 👤 worker`. The role stays the last word, which is what pane-role parsing reads.
 - **Role in the terminal title.** The terminal title shows `pi · <emoji> <role> · <cwd>`, which is useful when you are not running inside herdr.
 - **Coordination with herdr.** Herdr's pane label and the terminal title carry the same role info, so identification is consistent across surfaces.
 
@@ -404,7 +414,7 @@ Workaround: spawn test workers in a directory that is not a pitrix project:
 ```bash
 mkdir -p /tmp/pitrix-cwd
 cd /tmp/pitrix-cwd
-pitrix builder-test
+pitrix tank-test
 ```
 
 The worker has full access to pitrix tools (from the installed version) and can `cd /Users/kentaylor/developer/pitrix && <command>` to operate on the source tree. The local auto-load never fires because there is no `package.json` in `/tmp/pitrix-cwd`.

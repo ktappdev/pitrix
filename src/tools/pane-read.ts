@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { execSync } from "child_process";
-import { err, isValidPaneId } from "./shared";
+import { belongsToWorkspace, err, isValidPaneId } from "./shared";
 
 /** Valid herdr pane read sources. */
 const VALID_SOURCES = new Set(["visible", "recent", "recent-unwrapped", "detection"]);
@@ -86,6 +86,16 @@ export function registerPaneReadTool(pi: ExtensionAPI) {
       const format = params.format ?? "text";
       if (format !== "text" && format !== "ansi") {
         return err(`format must be 'text' or 'ansi'. Got: ${format}.`);
+      }
+
+      const workspaceId = process.env.HERDR_WORKSPACE_ID;
+      if (!workspaceId) {
+        return err("HERDR_WORKSPACE_ID not set — pitrix_pane_read requires a current workspace.");
+      }
+      if (!belongsToWorkspace(paneId, workspaceId)) {
+        return err(
+          `pane_id ${paneId} is outside current Herdr workspace ${workspaceId}. Use an exact pane ID from pitrix_panes().`,
+        );
       }
 
       try {

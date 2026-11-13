@@ -130,19 +130,19 @@ async function connect(
 }
 
 function readState(dir: string, id: string): StateFile | null {
-  const f = join(dir, ".pitrix", "threads", id, "state.json");
+  const f = join(dir, ".pitrix", "pitrixes", id, "state.json");
   return existsSync(f) ? (JSON.parse(readFileSync(f, "utf8")) as StateFile) : null;
 }
 
 function inboxFiles(dir: string, id: string, sub: "" | "processed" = ""): string[] {
-  const d = join(dir, ".pitrix", "threads", id, "inbox", sub);
+  const d = join(dir, ".pitrix", "pitrixes", id, "inbox", sub);
   return existsSync(d) ? readdirSync(d).filter(f => f.endsWith(".json")) : [];
 }
 
 /** Write an envelope straight into a mailbox the way bin/pitrix-cli.mjs would —
  *  inbox.tmp staging + rename — with no MCP server involved on the send side. */
 function enqueueRaw(dir: string, to: string, msg: Envelope): void {
-  const base = join(dir, ".pitrix", "threads", to);
+  const base = join(dir, ".pitrix", "pitrixes", to);
   mkdirSync(join(base, "inbox"), { recursive: true });
   mkdirSync(join(base, "inbox.tmp"), { recursive: true });
   const tail = msg.id.includes("/") ? msg.id.slice(msg.id.lastIndexOf("/") + 1) : msg.id;
@@ -216,10 +216,10 @@ describe("unit: postbox-mcp server", () => {
     assert.equal(files.length, 1, "exactly one envelope written to b's inbox");
     // Staging dir must be left empty after the rename (Appendix B enqueue).
     assert.equal(inboxFiles(dir, "b").length + inboxFiles(dir, "b", "processed").length, 1);
-    assert.equal(readdirSync(join(dir, ".pitrix", "threads", "b", "inbox.tmp")).length, 0);
+    assert.equal(readdirSync(join(dir, ".pitrix", "pitrixes", "b", "inbox.tmp")).length, 0);
 
     const env = JSON.parse(
-      readFileSync(join(dir, ".pitrix", "threads", "b", "inbox", files[0]), "utf8"),
+      readFileSync(join(dir, ".pitrix", "pitrixes", "b", "inbox", files[0]), "utf8"),
     ) as Envelope;
     assert.ok(env.id.startsWith("a/"), `id is <from>/<ulid>, got ${env.id}`);
     assert.equal(env.from, "a");
@@ -411,7 +411,7 @@ describe("unit: postbox-mcp server", () => {
   it("pitrix_list applies the liveness rule to a stale peer", async () => {
     const c = await spawnClient("a");
     // A peer whose lastSeen is old must read as stopped regardless of status.
-    const staleDir = join(dir, ".pitrix", "threads", "ghost");
+    const staleDir = join(dir, ".pitrix", "pitrixes", "ghost");
     mkdirSync(staleDir, { recursive: true });
     const old = new Date(Date.now() - 120_000).toISOString();
     writeFileSync(
@@ -432,16 +432,27 @@ describe("unit: postbox-mcp server", () => {
     assert.match(res.text, /ghost.*status=stopped/, "stale lastSeen overrides stored running");
   });
 
-  it("pitrix_journal returns content, a no-journal marker, and an unknown-pitrix error", async () => {
+  it("pitrix_journal lists papercuts, archives a legacy work journal, and errors on unknown ids", async () => {
     const c = await spawnClient("a");
-    const none = await c.call("pitrix_journal", { id: "a" });
-    assert.equal(none.text, "(no journal)");
+    const empty = await c.call("pitrix_journal", {});
+    assert.match(empty.text, /\(no matching issues\)/);
 
-    writeFileSync(join(dir, ".pitrix", "threads", "a", "journal.md"), "<!-- e --> hello\n");
-    const some = await c.call("pitrix_journal", { id: "a" });
-    assert.match(some.text, /hello/);
+    const reported = await c.call("pitrix_journal", {
+      action: "report",
+      title: "nmap missing",
+      area: "bash",
+      problem: "nmap: command not found",
+      impact: "recon blocked",
+    });
+    assert.match(reported.text, /Reported PC-001/);
+    const listed = await c.call("pitrix_journal", {});
+    assert.match(listed.text, /PC-001/);
 
-    const missing = await c.call("pitrix_journal", { id: "nope" });
+    writeFileSync(join(dir, ".pitrix", "pitrixes", "a", "journal.md"), "<!-- e --> hello\n");
+    const archived = await c.call("pitrix_journal", { action: "archive", id: "a" });
+    assert.match(archived.text, /hello/);
+
+    const missing = await c.call("pitrix_journal", { action: "archive", id: "nope" });
     assert.ok(missing.isError);
     assert.match(missing.text, /unknown pitrix/);
   });

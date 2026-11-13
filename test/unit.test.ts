@@ -31,8 +31,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { createPitrixStore } from "../src/state";
-import { createInbox } from "../src/inbox";
-import type { Injection } from "../src/inbox";
+import { createInbox, createInjectBatch } from "../src/inbox";
 import { DEADLINE_EXPIRY_GRACE_MS } from "../src/inbox";
 import { effectiveAgentStatus } from "../src/tools/shared";
 import { countPanesInTab, solePaneInTab } from "../src/tools/spawn";
@@ -50,21 +49,7 @@ import {
   readModelsConfig,
   writeModelsConfig,
 } from "../src/commands-models";
-import {
-  journalFingerprint,
-  isDuplicateOfLastEntry,
-  journalForkArgs,
-  journalMode,
-  journalSignature,
-  piSelfCommand,
-  shouldJournal,
-  JOURNAL_MIN_INTERVAL_MS,
-  isCompactionEntry,
-  decideCompaction,
-  JOURNAL_COMPACT_THRESHOLD,
-  JOURNAL_COMPACT_KEEP_RECENT,
-  JOURNAL_COMPACT_COOLDOWN_MS,
-} from "../src/journal";
+import { sameEnvelopeId } from "../src/core/ids";
 import { buildWakeLaunch } from "../src/restate/wake-launch";
 import { createLocalFsAdapter } from "../src/adapter/local-fs";
 import type { StorageAdapter } from "../src/adapter/types";
@@ -252,6 +237,31 @@ function writeJournal(h: Harness, id: string, content: string) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "journal.md"), content.trim() + "\n");
 }
+
+/** One solved + one open issue, in the exact on-disk format the journal uses. */
+const ISSUES_FIXTURE = `# Pitrix papercuts
+
+## PC-001 — nmap missing from PATH
+- [x] Solved
+- Reported: 2026-01-01T00:00:00.000Z · tank · t1
+- Area: bash
+- Reports: 1
+- Problem: nmap: command not found
+- Impact: recon blocked
+- Workaround: none
+- Help needed: install nmap
+- Resolution: 2026-01-02T00:00:00.000Z — installed
+
+## PC-002 — wordlist path differs per host
+- [ ] Solved
+- Reported: 2026-01-03T00:00:00.000Z · switch · t1
+- Area: wordlists
+- Reports: 2
+- Problem: /usr/share/wordlists missing
+- Impact: slow cracking
+- Workaround: used rockyou from ~/loot
+- Help needed: standardise wordlist path
+`;
 
 function owedRecord(from: string, id: string, summary = "?") {
   return { id, from, summary, receivedAt: new Date().toISOString() };
@@ -698,6 +708,18 @@ describe("local-fs: processed/ GC (Appendix B)", () => {
   });
 });
 
+describe("ids: sameEnvelopeId (prefix-tolerant correlation)", () => {
+  it("treats a bare ULID and its scoped form as the same envelope", () => {
+    assert.strictEqual(sameEnvelopeId("alice/01ABC", "01ABC"), true);
+    assert.strictEqual(sameEnvelopeId("01ABC", "alice/01ABC"), true);
+  });
+
+  it("does not match different ids or empty suffixes", () => {
+    assert.strictEqual(sameEnvelopeId("alice/01ABC", "alice/01ABD"), false);
+    assert.strictEqual(sameEnvelopeId("alice/", "bob/"), false);
+  });
+});
+
 describe("ids: envelope identity (§6.2)", () => {
   it("ulid() is 26 chars and monotonic within a millisecond", () => {
     const a = ulid(1000);
@@ -757,6 +779,46 @@ describe("tools: pitrix_wait", () => {
     const h = makeHarness(tmpDir);
     await callTool(h, "pitrix_wait", { ids: ["t1/a"], message: "now merge the results" });
     assert.strictEqual(h.store.barriers[0].message, "now merge the results");
+  });
+
+  it("action=cancel drops a barrier armed on a bad id", async () => {
+    const h = makeHarness(tmpDir);
+    await callTool(h, "pitrix_wait", { ids: ["t1/typo"] });
+    assert.strictEqual(h.store.barriers.length, 1);
+    const r = await callTool(h, "pitrix_wait", { action: "cancel", ids: ["t1/typo"] });
+    assert.match(r.content[0].text, /Cancelled barrier/);
+    assert.strictEqual(h.store.barriers.length, 0);
+  });
+
+  it("action=cancel by barrier id also drops it", async () => {
+    const h = makeHarness(tmpDir);
+    await callTool(h, "pitrix_wait", { ids: ["t1/a", "t1/b"] });
+    const barrierId = h.store.barriers[0].id;
+    await callTool(h, "pitrix_wait", { action: "cancel", ids: [barrierId] });
+    assert.strictEqual(h.store.barriers.length, 0);
+  });
+
+  it("warns instead of arming silently when a reply already arrived for that id", async () => {
+    const h = makeHarness(tmpDir);
+    seedRemoteThread(h, "alice");
+    const send = await callTool(h, "pitrix_send", { to: "alice", body: "do", expects: true });
+    const sentId = send.details.sent[0].id;
+    // Simulate the reply landing while an old barrier was armed, which
+    // settles the obligation and records the id in the settled ring.
+    await h.inbox.sendEnvelope("alice", "done", { re: sentId });
+    await h.inbox.deliver(
+      {
+        id: "alice/reply1",
+        from: "alice",
+        to: "t1",
+        body: "done",
+        sentAt: new Date().toISOString(),
+        re: sentId,
+      } as Envelope,
+      h.ctx,
+    );
+    const r = await callTool(h, "pitrix_wait", { ids: [sentId] });
+    assert.match(r.content[0].text, /a reply for .* already arrived/);
   });
 });
 
@@ -827,44 +889,25 @@ describe("tools: pitrix_status", () => {
     assert.doesNotMatch(r.content[0].text, /Owed replies:/);
   });
 
-  it("defaults tail to 15 entries for journal (compact one-liners)", async () => {
+  it("reports the shared papercut count instead of a work journal", async () => {
     const h = makeHarness(tmpDir);
-    // Write 60 entries
-    const entries = Array.from({ length: 60 }, (_, i) =>
-      journalEntry(nowStamp(), `task ${i}`),
-    ).join("");
-    writeJournal(h, h.store.pitrixId, entries);
+    mkdirSync(join(h.dir, ".pitrix"), { recursive: true });
+    writeFileSync(join(h.dir, ".pitrix", "issues.md"), ISSUES_FIXTURE);
     const r = await callTool(h, "pitrix_status");
-    // Compact mode: one line per entry, no "Working on:" prefix
-    assert.doesNotMatch(r.content[0].text, /task 0\b/);
-    assert.doesNotMatch(r.content[0].text, /task 44\b/);
-    assert.match(r.content[0].text, /task 45/);
-    assert.match(r.content[0].text, /task 59/);
-    // Should NOT contain full multi-line entry bodies
-    assert.doesNotMatch(r.content[0].text, /Working on: task/);
+    // One issue solved, one open.
+    assert.match(r.content[0].text, /Papercuts: 1 open, 1 solved\./);
+    // The old work-journal body must never leak into status any more.
+    assert.doesNotMatch(r.content[0].text, /Working on:/);
   });
 
-  it("tail=0 + compact=false returns full multi-line journal", async () => {
+  it("survives a damaged papercut log without hiding coordination state", async () => {
     const h = makeHarness(tmpDir);
-    const entries = Array.from({ length: 10 }, (_, i) =>
-      journalEntry(nowStamp(), `task ${i}`),
-    ).join("");
-    writeJournal(h, h.store.pitrixId, entries);
-    const r = await callTool(h, "pitrix_status", { tail: 0, compact: false });
-    assert.match(r.content[0].text, /Working on: task 0/);
-    assert.match(r.content[0].text, /Working on: task 9/);
-  });
-
-  it("explicit tail overrides default (compact one-liners)", async () => {
-    const h = makeHarness(tmpDir);
-    const entries = Array.from({ length: 20 }, (_, i) =>
-      journalEntry(nowStamp(), `task ${i}`),
-    ).join("");
-    writeJournal(h, h.store.pitrixId, entries);
-    const r = await callTool(h, "pitrix_status", { tail: 5 });
-    assert.doesNotMatch(r.content[0].text, /task 14\b/);
-    assert.match(r.content[0].text, /task 15/);
-    assert.match(r.content[0].text, /task 19/);
+    h.store.owed.push(owedRecord("boss", "boss/q1", "which parser?"));
+    mkdirSync(join(h.dir, ".pitrix"), { recursive: true });
+    writeFileSync(join(h.dir, ".pitrix", "issues.md"), "## PC-x — broken heading\n");
+    const r = await callTool(h, "pitrix_status");
+    assert.match(r.content[0].text, /Papercut journal unavailable:/);
+    assert.match(r.content[0].text, /boss\/q1/);
   });
 });
 
@@ -878,12 +921,17 @@ describe("tools: pitrix_list", () => {
   });
 });
 
-describe("tools: pitrix_journal", () => {
-  it("returns the full journal when tail=0 + compact=false", async () => {
+describe("tools: pitrix_journal (archive + papercuts)", () => {
+  it("reads a legacy work journal via action=archive", async () => {
     const h = makeHarness(tmpDir);
     seedRemoteThread(h, "alice");
     writeJournal(h, "alice", journalEntry(nowStamp(), "task A") + journalEntry(nowStamp(), "B"));
-    const r = await callTool(h, "pitrix_journal", { id: "alice", tail: 0, compact: false });
+    const r = await callTool(h, "pitrix_journal", {
+      action: "archive",
+      id: "alice",
+      tail: 0,
+      compact: false,
+    });
     assert.match(r.content[0].text, /task A/);
     assert.match(r.content[0].text, /Working on: B/);
   });
@@ -895,7 +943,7 @@ describe("tools: pitrix_journal", () => {
       journalEntry(nowStamp(), `task ${i}`),
     ).join("");
     writeJournal(h, "alice", entries);
-    const r = await callTool(h, "pitrix_journal", { id: "alice" });
+    const r = await callTool(h, "pitrix_journal", { action: "archive", id: "alice" });
     // Compact mode: one line per entry, no "Working on:" prefix
     assert.doesNotMatch(r.content[0].text, /task 0\b/);
     assert.doesNotMatch(r.content[0].text, /task 44\b/);
@@ -904,28 +952,32 @@ describe("tools: pitrix_journal", () => {
     assert.doesNotMatch(r.content[0].text, /Working on: task/);
   });
 
-  it("tail limits to the last N entries (compact)", async () => {
+  it("archive tail limits to the last N entries (compact)", async () => {
     const h = makeHarness(tmpDir);
     seedRemoteThread(h, "alice");
     writeJournal(h, "alice", journalEntry(nowStamp(), "old") + journalEntry(nowStamp(), "newest"));
-    const r = await callTool(h, "pitrix_journal", { id: "alice", tail: 1 });
+    const r = await callTool(h, "pitrix_journal", { action: "archive", id: "alice", tail: 1 });
     assert.doesNotMatch(r.content[0].text, /\bold\b/);
     assert.match(r.content[0].text, /newest/);
   });
 
-  it("lookbackMinutes excludes entries older than the cutoff (compact)", async () => {
+  it("archive lookbackMinutes excludes entries older than the cutoff (compact)", async () => {
     const h = makeHarness(tmpDir);
     seedRemoteThread(h, "alice");
     const oldTs = stamp(new Date(Date.now() - 3 * 60 * 60_000));
     writeJournal(h, "alice", journalEntry(oldTs, "ancient") + journalEntry(nowStamp(), "fresh"));
-    const r = await callTool(h, "pitrix_journal", { id: "alice", lookbackMinutes: 60 });
+    const r = await callTool(h, "pitrix_journal", {
+      action: "archive",
+      id: "alice",
+      lookbackMinutes: 60,
+    });
     assert.doesNotMatch(r.content[0].text, /ancient/);
     assert.match(r.content[0].text, /fresh/);
   });
 
-  it("errors for an unknown pitrix id", async () => {
+  it("archive errors for an unknown pitrix id", async () => {
     const h = makeHarness(tmpDir);
-    const r = await callTool(h, "pitrix_journal", { id: "ghost" });
+    const r = await callTool(h, "pitrix_journal", { action: "archive", id: "ghost" });
     assert.strictEqual(r.details.ok, false);
   });
 });
@@ -959,6 +1011,17 @@ describe("inbox: deliver (correlation, §9)", () => {
     assert.match(h.calls[0].content, /done/);
     assert.match(h.calls[0].content, /barrier "b1" resolved/);
     assert.strictEqual(h.store.barriers.length, 0);
+  });
+
+  it("settles an obligation when the reply echoes only the bare ULID", async () => {
+    const h = makeHarness(tmpDir);
+    const send = await h.inbox.sendEnvelope("alice", "one", { expects: true });
+    await h.inbox.deliver(
+      envelope({ from: "alice", body: "ok", re: send.id.slice(send.id.lastIndexOf("/") + 1) }),
+      h.ctx,
+    );
+    assert.deepStrictEqual(h.store.obligations, []);
+    assert.strictEqual(h.store.settled.length, 1);
   });
 
   it("a reply clears only the matching obligation", async () => {
@@ -1420,10 +1483,10 @@ describe("Errata 3: heartbeat coalesces its sources into one inject (§7.5)", ()
       sentAt: new Date().toISOString(),
       deadline: new Date(Date.now() - 1000).toISOString(),
     });
-    const parts: Injection[] = [];
-    await h.inbox.drainInbox(h.ctx, parts);
-    await h.inbox.checkDeadlines(h.ctx, parts);
-    h.inbox.inject(parts, h.ctx);
+    const batch = createInjectBatch();
+    await h.inbox.drainInbox(h.ctx, batch);
+    await h.inbox.checkDeadlines(h.ctx, batch);
+    h.inbox.inject(batch.parts, h.ctx);
     assert.strictEqual(h.calls.length, 1, "one coalesced message");
     assert.match(h.calls[0].content, /queued envelope/);
     assert.match(h.calls[0].content, /obligation overdue #t1\/late/);
@@ -1452,113 +1515,6 @@ describe("Errata 3: heartbeat coalesces its sources into one inject (§7.5)", ()
     await h.inbox.drainInbox(h.ctx);
     assert.strictEqual(h.calls.length, 1);
     assert.match(h.calls[0].content, /solo drain/);
-  });
-});
-
-describe("state: journal gating", () => {
-  it("journalFingerprint keeps only Working on / Done lines, case/whitespace-insensitive", () => {
-    const a = "Working on: X\nDone: y\nDoing: whatever\nNext: n1\nBlockers: none";
-    const b = "working on:  X\ndone: y\nDoing: different\nNext: n2\nBlockers: some";
-    assert.strictEqual(journalFingerprint(a), journalFingerprint(b));
-  });
-
-  it("isDuplicateOfLastEntry matches when Working on/Done are identical to the last entry", () => {
-    const journal = journalEntry(nowStamp(), "task A", "step 1");
-    const dupe = "Working on: task A\nDone: step 1\nDoing: x\nNext: y\nBlockers: none";
-    assert.strictEqual(isDuplicateOfLastEntry(journal, dupe), true);
-  });
-
-  it("isDuplicateOfLastEntry does not match genuinely different content", () => {
-    const journal = journalEntry(nowStamp(), "task A", "step 1");
-    const fresh = "Working on: task B\nDone: step 2\nDoing: x\nNext: y\nBlockers: none";
-    assert.strictEqual(isDuplicateOfLastEntry(journal, fresh), false);
-  });
-
-  it("isDuplicateOfLastEntry returns false when no journal content exists yet", () => {
-    assert.strictEqual(isDuplicateOfLastEntry(undefined, "Working on: x\nDone: y"), false);
-  });
-});
-
-describe("lifecycle: journalSignature / shouldJournal", () => {
-  function bareStore() {
-    const h = makeHarness(tmpDir);
-    return h.store;
-  }
-
-  it("an unchanged signature with no tool call skips journaling after the first check", () => {
-    const store = bareStore();
-    assert.strictEqual(shouldJournal(store, true), true); // first: signature unset
-    assert.strictEqual(shouldJournal(store, false), false);
-  });
-
-  it("a tool-using turn inside the rate-limit window defers to a run-end wrap-up", () => {
-    const store = bareStore();
-    assert.strictEqual(shouldJournal(store, true), true);
-    assert.strictEqual(shouldJournal(store, true), false); // rate-limited, records debt
-    assert.strictEqual(store.journalDebt, true);
-    assert.strictEqual(shouldJournal(store, false, "run-end"), true); // debt repaid
-    assert.strictEqual(store.journalDebt, false);
-  });
-
-  it("a tool-using turn past the rate-limit window journals immediately", () => {
-    const store = bareStore();
-    assert.strictEqual(shouldJournal(store, true), true);
-    store.lastJournalAt = Date.now() - JOURNAL_MIN_INTERVAL_MS - 1;
-    assert.strictEqual(shouldJournal(store, true), true);
-  });
-
-  it("a changed signature journals even without a tool call, ignoring the rate limit", () => {
-    const store = bareStore();
-    assert.strictEqual(shouldJournal(store, true), true);
-    store.obligations.push({
-      id: "t1/new",
-      to: "alice",
-      summary: "x",
-      sentAt: new Date().toISOString(),
-    });
-    assert.strictEqual(shouldJournal(store, false), true);
-  });
-
-  it('phase "done" journals a run that used tools, exactly once', () => {
-    const store = bareStore();
-    assert.strictEqual(shouldJournal(store, true, "done"), true);
-    assert.strictEqual(shouldJournal(store, false, "done"), false);
-  });
-
-  it("journalSignature changes when an obligation is added", () => {
-    const store = bareStore();
-    const before = journalSignature(store);
-    store.obligations.push({
-      id: "t1/x",
-      to: "alice",
-      summary: "s",
-      sentAt: new Date().toISOString(),
-    });
-    assert.notStrictEqual(journalSignature(store), before);
-  });
-
-  it("the journal fork loads extensions so provider models resolve (ghost chain prevented by hasThreadIdentity)", () => {
-    const args = journalForkArgs("/ses/file.jsonl", "/tmp/x");
-    assert.ok(!args.includes("--no-extensions"), "extensions load so journal model can resolve");
-    assert.ok(args.includes("--fork"));
-    assert.ok(!args.includes("--model"), "no model pinned unless configured");
-  });
-
-  it("piSelfCommand re-invokes pi the way this process was started", () => {
-    const nodeLaunch = piSelfCommand(["--print", "x"], "/usr/bin/node", "/opt/pi/cli.js");
-    assert.deepStrictEqual(nodeLaunch, {
-      cmd: "/usr/bin/node",
-      args: ["/opt/pi/cli.js", "--print", "x"],
-    });
-    const standalone = piSelfCommand(["--print", "x"], "/opt/pi/bin/pi", undefined);
-    assert.deepStrictEqual(standalone, { cmd: "/opt/pi/bin/pi", args: ["--print", "x"] });
-  });
-
-  it("the journal fork inherits the session's model unless one is pinned", () => {
-    assert.ok(!journalForkArgs("/s.jsonl", "/tmp/x").includes("--model"));
-    const pinned = journalForkArgs("/s.jsonl", "/tmp/x", "deepseek/deepseek-chat");
-    assert.ok(pinned.includes("--model"));
-    assert.ok(pinned.includes("deepseek/deepseek-chat"));
   });
 });
 
@@ -1899,47 +1855,49 @@ describe("commands-models: pure helpers", () => {
     const dir = mkdtempSync(join(tmpdir(), "pitrix-test-"));
     try {
       const p = join(dir, "models.json");
-      writeModelsConfig(p, { builder: "deepseek/deepseek-v4-pro", theme: "tokyo-night" });
+      writeModelsConfig(p, { tank: "deepseek/deepseek-v4-pro", theme: "matrix" });
       const raw = readFileSync(p, "utf8");
-      assert.match(raw, /"builder": "deepseek\/deepseek-v4-pro"/);
-      assert.match(raw, /"theme": "tokyo-night"/);
+      assert.match(raw, /"tank": "deepseek\/deepseek-v4-pro"/);
+      assert.match(raw, /"theme": "matrix"/);
       // 2-space indent
-      assert.match(raw, /\n {2}"builder"/);
+      assert.match(raw, /\n {2}"tank"/);
     } finally {
       rmSync(dir, { recursive: true });
     }
   });
 
-  it("buildRoleItems includes standard roles in order", () => {
+  it("buildRoleItems includes crew roles in order", () => {
     const items = buildRoleItems({});
     const labels = items.map(i => i.label);
-    // default first, then journal, then builder, reviewer, tester, …
+    // default first, then the Matrix crew, then generic worker
     assert.equal(labels[0], "default");
-    assert.equal(labels[1], "journal");
-    assert.equal(labels[2], "builder");
-    assert.equal(labels[3], "reviewer");
+    assert.equal(labels[1], "tank");
+    assert.equal(labels[2], "trinity");
+    assert.ok(labels.includes("neo"));
+    assert.ok(labels.includes("merovingian"));
+    assert.ok(labels.includes("worker"));
     assert.ok(labels.includes("(reset all)"));
     assert.ok(labels.includes("(done)"));
   });
 
   it("buildRoleItems shows current model as description", () => {
-    const items = buildRoleItems({ builder: "deepseek/deepseek-v4-pro" });
-    const builder = items.find(i => i.label === "builder")!;
-    assert.equal(builder.description, "deepseek/deepseek-v4-pro");
-    const tester = items.find(i => i.label === "tester")!;
-    assert.equal(tester.description, "(not set)");
+    const items = buildRoleItems({ tank: "deepseek/deepseek-v4-pro" });
+    const tank = items.find(i => i.label === "tank")!;
+    assert.equal(tank.description, "deepseek/deepseek-v4-pro");
+    const neo = items.find(i => i.label === "neo")!;
+    assert.equal(neo.description, "(not set)");
   });
 
   it("buildRoleItems excludes theme and coordinator keys", () => {
     const items = buildRoleItems({
-      theme: "tokyo-night",
+      theme: "matrix",
       coordinator: "windsurf/glm-5-2",
-      builder: "deepseek/deepseek-v4-pro",
+      tank: "deepseek/deepseek-v4-pro",
     });
     const labels = items.map(i => i.label);
     assert.ok(!labels.includes("theme"));
     assert.ok(!labels.includes("coordinator"));
-    assert.ok(labels.includes("builder"));
+    assert.ok(labels.includes("tank"));
   });
 
   it("buildRoleItems includes custom role keys from config", () => {
@@ -1981,32 +1939,13 @@ describe("commands-models: pure helpers", () => {
     assert.match(clearItem.description!, /was deepseek\/deepseek-v4-pro/);
   });
 
-  it("buildRoleItems includes journal role after default", () => {
-    const items = buildRoleItems({});
-    const labels = items.map(i => i.label);
-    assert.equal(labels[0], "default");
-    assert.equal(labels[1], "journal");
-    const journal = items.find(i => i.label === "journal")!;
-    assert.equal(journal.description, "(inherits coordinator model)");
-  });
-
-  it("buildRoleItems shows journal model as description when set", () => {
+  it("buildRoleItems no longer offers the retired journal role or cadence", () => {
     const items = buildRoleItems({ journal: "deepseek/deepseek-v4-flash" });
-    const journal = items.find(i => i.label === "journal")!;
-    assert.equal(journal.description, "deepseek/deepseek-v4-flash");
-  });
-
-  it("buildRoleItems includes (journal cadence) entry", () => {
-    const items = buildRoleItems({ "journal-cadence": "done" });
-    const cadence = items.find(i => i.label === "(journal cadence)")!;
-    assert.ok(cadence);
-    assert.equal(cadence.description, "done");
-  });
-
-  it("buildRoleItems (journal cadence) shows done (default) when unset", () => {
-    const items = buildRoleItems({});
-    const cadence = items.find(i => i.label === "(journal cadence)")!;
-    assert.equal(cadence.description, "done (default)");
+    const labels = items.map(i => i.label);
+    // Retired: work journaling was replaced by the papercut journal, so
+    // neither the fork model nor the cadence is configurable any more.
+    assert.ok(!labels.includes("journal"));
+    assert.ok(!labels.includes("(journal cadence)"));
   });
 
   it("buildRoleItems filters journal-cadence from custom role keys", () => {
@@ -2014,67 +1953,6 @@ describe("commands-models: pure helpers", () => {
     const labels = items.map(i => i.label);
     assert.ok(!labels.includes("journal-cadence"));
     assert.ok(labels.includes("my-role"));
-  });
-});
-
-describe("journal: journalMode with modelsPath", () => {
-  function makePi(flag?: string) {
-    const flags: Record<string, string | boolean | undefined> = {};
-    if (flag !== undefined) flags["pitrix-journal"] = flag;
-    return { getFlag: (name: string) => flags[name] } as unknown as ExtensionAPI;
-  }
-
-  it("returns done when models.json has journal-cadence done and no CLI flag", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pitrix-jm-"));
-    try {
-      const p = join(dir, "models.json");
-      writeFileSync(p, JSON.stringify({ "journal-cadence": "done" }));
-      assert.equal(journalMode(makePi(), p), "done");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns turn when models.json explicitly sets journal-cadence turn", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pitrix-jm-"));
-    try {
-      const p = join(dir, "models.json");
-      writeFileSync(p, JSON.stringify({ "journal-cadence": "turn" }));
-      assert.equal(journalMode(makePi(), p), "turn");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("CLI flag wins over models.json", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pitrix-jm-"));
-    try {
-      const p = join(dir, "models.json");
-      writeFileSync(p, JSON.stringify({ "journal-cadence": "done" }));
-      assert.equal(journalMode(makePi("off"), p), "off");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls through to done on invalid JSON", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pitrix-jm-"));
-    try {
-      const p = join(dir, "models.json");
-      writeFileSync(p, "{not valid json");
-      assert.equal(journalMode(makePi(), p), "done");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("returns done when models.json absent", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pitrix-jm-"));
-    try {
-      assert.equal(journalMode(makePi(), join(dir, "models.json")), "done");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });
 
@@ -2394,7 +2272,13 @@ describe("adapter seam: core logic against a fake in-memory adapter", () => {
     const ctx = {
       ui: { setStatus: () => {}, setTitle: () => {} },
     } as unknown as ExtensionCommandContext;
-    const r = await tools["pitrix_journal"].execute("t", { id: "solo" }, undefined, undefined, ctx);
+    const r = await tools["pitrix_journal"].execute(
+      "t",
+      { action: "archive", id: "solo" },
+      undefined,
+      undefined,
+      ctx,
+    );
     assert.strictEqual(r.details.ok, false);
     assert.match(r.content[0].text, /no journal channel/);
   });
@@ -2968,68 +2852,6 @@ describe("state: watcher idempotency", () => {
   });
 });
 
-describe("journal: compaction (auto at 200 entries)", () => {
-  it("JOURNAL_COMPACT_THRESHOLD is 200", () => {
-    assert.strictEqual(JOURNAL_COMPACT_THRESHOLD, 200);
-  });
-  it("JOURNAL_COMPACT_KEEP_RECENT is 50", () => {
-    assert.strictEqual(JOURNAL_COMPACT_KEEP_RECENT, 50);
-  });
-  it("JOURNAL_COMPACT_COOLDOWN_MS is 24h", () => {
-    assert.strictEqual(JOURNAL_COMPACT_COOLDOWN_MS, 24 * 60 * 60 * 1000);
-  });
-
-  it("isCompactionEntry detects the marker at the start of an entry", () => {
-    assert.strictEqual(isCompactionEntry("<!-- COMPACTION 2026-01-15 10:30 -->\nsummary"), true);
-    assert.strictEqual(isCompactionEntry("\n<!-- COMPACTION 2026-01-15 10:30 -->"), true);
-  });
-  it("isCompactionEntry returns false for regular journal entries", () => {
-    assert.strictEqual(isCompactionEntry("<!-- 2026-01-15 10:30 -->\nWorking on: x"), false);
-    assert.strictEqual(isCompactionEntry("Working on: x\nDone: y"), false);
-  });
-
-  it("decideCompaction returns null when entries are under the threshold", () => {
-    const entries = Array.from({ length: 100 }, (_, i) => `<!-- ${i} -->\nentry ${i}`);
-    const content = entries.join("\n");
-    assert.strictEqual(decideCompaction(content), null);
-  });
-
-  it("decideCompaction splits oldest from newest when over the threshold", () => {
-    const entries = Array.from({ length: 210 }, (_, i) => `<!-- ${i} -->\nentry ${i}`);
-    const content = entries.join("\n");
-    const plan = decideCompaction(content, Date.now());
-    assert.ok(plan);
-    assert.strictEqual(plan.toSummarize.length, 210 - JOURNAL_COMPACT_KEEP_RECENT);
-    assert.strictEqual(plan.toKeep.length, JOURNAL_COMPACT_KEEP_RECENT);
-    // First summarized entry is index 0; first kept is the boundary.
-    assert.ok(plan.toSummarize[0].startsWith("<!-- 0 -->"));
-    assert.ok(plan.toKeep[0].startsWith(`<!-- ${210 - JOURNAL_COMPACT_KEEP_RECENT} -->`));
-    assert.ok(plan.toKeep[plan.toKeep.length - 1].startsWith("<!-- 209 -->"));
-  });
-
-  it("decideCompaction returns null when a recent COMPACTION marker is within cooldown", () => {
-    const recent = new Date(Date.now() - 60_000); // 1 minute ago
-    const ts = recent.toISOString().slice(0, 16).replace("T", " ");
-    const entries = [
-      ...Array.from({ length: 209 }, (_, i) => `<!-- ${i} -->\nentry ${i}`),
-      `<!-- COMPACTION ${ts} -->\nold summary`,
-    ];
-    const plan = decideCompaction(entries.join("\n"), Date.now());
-    assert.strictEqual(plan, null, "cooldown must suppress back-to-back compactions");
-  });
-
-  it("decideCompaction returns a plan when the last COMPACTION marker is older than cooldown", () => {
-    const longAgo = new Date(Date.now() - JOURNAL_COMPACT_COOLDOWN_MS - 60_000);
-    const ts = longAgo.toISOString().slice(0, 16).replace("T", " ");
-    const entries = [
-      ...Array.from({ length: 209 }, (_, i) => `<!-- ${i} -->\nentry ${i}`),
-      `<!-- COMPACTION ${ts} -->\nancient summary`,
-    ];
-    const plan = decideCompaction(entries.join("\n"), Date.now());
-    assert.ok(plan, "cooldown expired — must compact again");
-  });
-});
-
 describe("local-fs: journal lock and setJournal", () => {
   it("acquireJournalLock succeeds on a free pitrix dir", async () => {
     const adapter = createLocalFsAdapter();
@@ -3086,57 +2908,55 @@ describe("local-fs: journal lock and setJournal", () => {
 });
 
 describe("commands: /pitrix-journal", () => {
-  it("no args shows the last 12 entries", async () => {
+  function writeIssues(h: Harness, content = ISSUES_FIXTURE) {
+    mkdirSync(join(h.dir, ".pitrix"), { recursive: true });
+    writeFileSync(join(h.dir, ".pitrix", "issues.md"), content);
+  }
+
+  it("defaults to open issues", async () => {
     const h = makeHarness(tmpDir);
-    const entries = Array.from({ length: 20 }, (_, i) => journalEntry(nowStamp(), `task ${i}`));
-    writeJournal(h, "t1", entries.join(""));
+    writeIssues(h);
     await callCommand(h, "/pitrix-journal");
     const text = h.notifications.at(-1)!.text;
-    // Last entry must be visible, first must not.
-    assert.match(text, /Working on: task 19/);
-    assert.doesNotMatch(text, /Working on: task 0/);
+    assert.match(text, /PC-002/);
+    assert.doesNotMatch(text, /PC-001/);
   });
 
-  it("status reports entry count, size, oldest and newest timestamps", async () => {
+  it("status reports open/solved counts and the log path", async () => {
     const h = makeHarness(tmpDir);
-    writeJournal(h, "t1", journalEntry(nowStamp(), "first") + journalEntry(nowStamp(), "last"));
+    writeIssues(h);
     await callCommand(h, "/pitrix-journal", "status");
     const text = h.notifications.at(-1)!.text;
-    assert.match(text, /2 entries/);
-    assert.match(text, /bytes/);
-    assert.match(text, /oldest/);
-    assert.match(text, /newest/);
+    assert.match(text, /1 open, 1 solved/);
+    assert.match(text, /issues\.md/);
   });
 
-  it("tail N shows exactly N most-recent entries", async () => {
+  it("show PC-001 prints the full issue body", async () => {
     const h = makeHarness(tmpDir);
-    const entries = Array.from({ length: 5 }, (_, i) => journalEntry(nowStamp(), `t${i}`));
-    writeJournal(h, "t1", entries.join(""));
-    await callCommand(h, "/pitrix-journal", "tail 2");
+    writeIssues(h);
+    await callCommand(h, "/pitrix-journal", "show PC-001");
     const text = h.notifications.at(-1)!.text;
-    assert.match(text, /Working on: t4/);
-    assert.doesNotMatch(text, /Working on: t0/);
+    assert.match(text, /nmap: command not found/);
+    assert.match(text, /Resolution:/);
   });
 
-  it("trim N keeps only the last N entries (no fork)", async () => {
+  it("solve PC-001 marks the issue solved with the operator note", async () => {
     const h = makeHarness(tmpDir);
-    const entries = Array.from({ length: 10 }, (_, i) => journalEntry(nowStamp(), `task ${i}`));
-    writeJournal(h, "t1", entries.join(""));
-    await callCommand(h, "/pitrix-journal", "trim 3");
-    const content = await h.store.adapter.readJournal!("t1");
-    assert.match(h.notifications.at(-1)!.text, /Trimmed: 10 → 3/);
-    // Most recent 3 must survive.
-    assert.match(content!, /Working on: task 9/);
-    assert.match(content!, /Working on: task 7/);
-    assert.doesNotMatch(content!, /Working on: task 0/);
+    writeIssues(h);
+    await callCommand(h, "/pitrix-journal", "solve PC-002 wordlist path fixed");
+    const text = h.notifications.at(-1)!.text;
+    assert.match(text, /PC-002: marked solved/);
+    assert.match(readFileSync(join(h.dir, ".pitrix", "issues.md"), "utf8"), /wordlist path fixed/);
   });
 
-  it("clear deletes the journal", async () => {
+  it("rejects retired trim/clear/compact actions instead of destroying the log", async () => {
     const h = makeHarness(tmpDir);
-    writeJournal(h, "t1", journalEntry(nowStamp(), "stuff"));
-    assert.ok(existsSync(join(h.store.pitrixDir, "journal.md")));
+    writeIssues(h);
     await callCommand(h, "/pitrix-journal", "clear");
-    assert.ok(!existsSync(join(h.store.pitrixDir, "journal.md")));
+    const last = h.notifications.at(-1)!;
+    assert.match(last.text, /Usage: \/pitrix-journal/);
+    // the log is untouched
+    assert.match(readFileSync(join(h.dir, ".pitrix", "issues.md"), "utf8"), /PC-001/);
   });
 
   it("refuses to run when the pitrix never activated (opt-in gate)", async () => {
@@ -3275,9 +3095,7 @@ describe("role and prompt contracts", () => {
       barriers: [],
       owedNudgePending: false,
       owedSilentStreak: 0,
-      lastJournalSignature: null,
-      lastJournalAt: 0,
-      journalDebt: false,
+      settled: [],
     });
     assert.match(prompt, /workspace.*\n\n### Role: Worker/);
     assert.match(prompt, /work lost\.\n\n## Tool Availability Protocol/);

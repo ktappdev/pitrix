@@ -31,12 +31,11 @@ export default function (pi: ExtensionAPI) {
   pi.registerFlag("pitrix-journal", {
     type: "string",
     description:
-      'Journal cadence: "turn", "done" (default, one entry per run at agent_end), or "off". Overrides .pitrix/models.json "journal-cadence" key.',
+      "Deprecated, ignored: automatic work journaling was replaced by explicit papercut reporting (pitrix_journal).",
   });
   pi.registerFlag("pitrix-journal-model", {
     type: "string",
-    description:
-      'Model for journal fork entries (e.g. deepseek/deepseek-chat). Overrides .pitrix/models.json "journal" key. Default: the pitrix\'s own model — a pinned model must resolve on this machine or journaling fails.',
+    description: "Deprecated, ignored: papercut reporting makes no separate model calls.",
   });
   pi.registerFlag("pitrix-storage", {
     type: "string",
@@ -48,8 +47,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerFlag("pitrix-theme", {
     type: "string",
-    description:
-      "Theme override (default: matrix). Pass a theme name or path to .json file.",
+    description: "Theme override (default: matrix). Pass a theme name or path to .json file.",
   });
 
   const adapter = createConfiguredAdapter(pi);

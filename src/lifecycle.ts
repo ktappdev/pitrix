@@ -1,10 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { PitrixStore, PitrixState } from "./core/types";
-import type { Inbox, Injection } from "./inbox";
+import { createInjectBatch, type Inbox, type Injection } from "./inbox";
 import { threadModelPrompt } from "./core/system-prompt";
-import { journalMode, shouldJournal } from "./journal";
 import { roleEmoji } from "./core/roles";
-import { purgeStalePcodes } from "./tools/purge";
+import { purgeStalePcodes, referencedPitrixIds } from "./tools/purge";
 import {
   startHerdrListener,
   setListenerHandle,
@@ -13,15 +12,32 @@ import {
 } from "./herdr/listener";
 import { execSync } from "node:child_process";
 import { basename, dirname, join } from "node:path";
-import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
+import { detectRuntime, type RuntimeKind } from "./runtime/detect";
+import {
+  advanceSitrep,
+  initialSitrepStreak,
+  resolveSitrepInterval,
+  resolveSitrepMaxIdle,
+  sitrepActionable,
+  sitrepSignature,
+  type SitrepInputs,
+} from "./core/sitrep";
+import { isProtectedTabLabel, tabLabelMap } from "./tools/shared";
 
-/** Interval for periodic coordinator sit-rep injections (ms).
- *  Every N minutes, if the coordinator is idle and has tracked panes,
- *  inject a sit-rep prompt so it checks worker health and stale barriers.
- *  Override with PITRIX_SITREP_INTERVAL_MS env var. */
-const SITREP_INTERVAL_MS = Number(process.env.PITRIX_SITREP_INTERVAL_MS) || 600_000; // 10 min default
+/** Resolved at arming time, not module load: env read at import time makes the
+ *  policy untestable (and a shell-exported override silently rewrites it for
+ *  every test that imports this file). */
+function sitRepIntervalMs(): number {
+  return resolveSitrepInterval(process.env.PITRIX_SITREP_INTERVAL_MS);
+}
+
+/** Consecutive unchanged checks tolerated before the timer stops itself —
+ *  see core/sitrep.ts for the policy. 0 = poll forever. */
+function sitRepMaxIdle(): number {
+  return resolveSitrepMaxIdle(process.env.PITRIX_SITREP_MAX_IDLE);
+}
 
 /** Wiring into pi's event stream: state transitions across the turn cycle,
  *  the silent-debtor nudge, journal cadence triggers, and the pitrix-model
@@ -34,12 +50,15 @@ function restingState(store: PitrixStore, whenFree: PitrixState): PitrixState {
   return whenFree;
 }
 
-/** Rename this pane in herdr so the label shows role emoji + name
- *  (e.g. 🧭 coordinator). Uses $HERDR_PANE_ID — never rely on focused pane.
- *  Startup-only, so execSync is fine. Errors logged, not fatal. */
+/** Rename this pane in herdr so the label names pitrix and the role
+ *  (e.g. 📬 pitrix 🟢 coordinator). The leading badge is what tells a pitrix
+ *  pane apart from a plain pi pane at a glance; the role stays the last word
+ *  so pane-role parsing (extractRole) keeps working. Uses $HERDR_PANE_ID —
+ *  never rely on focused pane. Startup-only, so execSync is fine. Errors
+ *  logged, not fatal. */
 function setHerdrPaneLabel(store: PitrixStore): void {
   if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) return;
-  const label = `${roleEmoji(store.role)} ${store.role ?? "worker"}`;
+  const label = `📬 pitrix ${roleEmoji(store.role)} ${store.role ?? "worker"}`;
   try {
     execSync(`herdr pane rename "${process.env.HERDR_PANE_ID}" "${label}"`, {
       stdio: "pipe",
@@ -56,10 +75,9 @@ function setHerdrPaneLabel(store: PitrixStore): void {
  *
  *  Forked sessions are excluded: `--fork` copies all entries (including
  *  pitrix-identity) into a new session with a `parentSession` header. Without
- *  this guard, a journal fork would inherit the coordinator's identity,
- *  activate, persist state over the real pitrix, and fork another journal —
- *  the ghost-chain bug. A fork is never the same pitrix, even if it carries
- *  the identity entry. */
+ *  this guard, a fork would inherit the coordinator's identity, activate, and
+ *  persist state over the real pitrix — two processes, one id. A fork is
+ *  never the same pitrix, even if it carries the identity entry. */
 function hasThreadIdentity(ctx: ExtensionContext): boolean {
   try {
     // A forked session (header.parentSession set) is never a pitrix, even if
@@ -121,6 +139,89 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
   let stopHerdrListener: HerdrListenerHandle | null = null;
   let sitRepTimer: NodeJS.Timeout | null = null;
 
+  // --- Periodic sit-rep, bounded (core/sitrep.ts) -------------------------
+  // Armed only for a coordinator running inside herdr. The timer stops itself
+  // once consecutive checks stop finding news, and restarts on real activity.
+  let sitRepEligible = false;
+  let sitRepCtx: ExtensionContext | null = null;
+  let sitRepStreak = initialSitrepStreak();
+
+  /** The picture a sit-rep inspects, right now. */
+  function currentSitrepInputs(): SitrepInputs {
+    return {
+      trackedPanes: getTrackedPaneCount(),
+      obligations: store.obligations.map(o => o.id),
+      barriers: store.barriers.map(b => b.id),
+      owed: store.owed.map(o => o.id),
+    };
+  }
+
+  function stopSitRepTimer(): void {
+    if (sitRepTimer) clearInterval(sitRepTimer);
+    sitRepTimer = null;
+  }
+
+  /** Real activity: the next check gets a fresh baseline, and a timer that
+   *  paused itself starts checking again. Deliberately NOT called for the
+   *  sit-rep's own injection — that would reset the very cap it enforces. */
+  function notePitrixActivity(): void {
+    sitRepStreak = initialSitrepStreak();
+    if (sitRepEligible && sitRepCtx && !sitRepTimer) armSitRepTimer(sitRepCtx);
+  }
+
+  /** (Re)start the sit-rep interval against this session's context. */
+  function armSitRepTimer(ctx: ExtensionContext): void {
+    stopSitRepTimer();
+    sitRepCtx = ctx;
+    sitRepTimer = setInterval(() => {
+      // Skip if coordinator is actively working or thinking
+      if (store.state === "thinking" || store.state === "working" || store.state === "on-hold") {
+        return;
+      }
+      // Skip if compaction is in progress — injection would race context rewrite
+      if (!inbox.canInject()) {
+        return;
+      }
+      // Only wake the model when coordination is actually in flight — a reply
+      // this pitrix is waiting on, an armed barrier, or a reply it owes. Idle
+      // worker panes that already answered need nothing: they are reusable
+      // context, and treating their pane as the gate is what made sit-reps
+      // fire after the work was delivered.
+      const inputs = currentSitrepInputs();
+      if (!sitrepActionable(inputs)) {
+        return;
+      }
+
+      const signature = sitrepSignature(inputs);
+      const maxIdle = sitRepMaxIdle();
+      const { streak, decision } = advanceSitrep(sitRepStreak, signature, maxIdle);
+      sitRepStreak = streak;
+
+      // Nothing has changed for maxIdle checks in a row: stop waking the model
+      // over an unchanged picture. The session stays alive and silent — the
+      // next operator message or delivered envelope re-arms the timer via
+      // notePitrixActivity. `maxIdle === 0` never pauses.
+      if (decision === "pause") {
+        stopSitRepTimer();
+        ctx.ui.notify(
+          `Sit-rep paused: ${maxIdle} checks in a row found no changes. No further checks until you send a message or pitrix traffic arrives.`,
+          "info",
+        );
+        return;
+      }
+
+      // Inject sit-rep as followUp (non-interrupting — waits for current
+      // turn). A pitrix-system CustomMessage keeps it collapsed in the
+      // operator view.
+      const sitrep =
+        "[pitrix-system] Periodic sit-rep: coordination is still in flight. Run pitrix_panes(), pitrix_list(), and pitrix_status(tail=5). Check for: (1) zombie workers — working but no recent activity, (2) stale barriers — expired deadlines from dead pitrixes. Act on real problems — close zombie panes (pitrix_cleanup_panes), purge stale barriers (pitrix_purge), answer any reply you owe. Leave idle workers that already replied alone: they are reusable context, not clutter. Don't just report.";
+      pi.sendMessage(
+        { customType: "pitrix-system", content: sitrep, display: true, details: {} },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
+    }, sitRepIntervalMs());
+  }
+
   // Targeted guard: upstream extensions (e.g. pi-windsurf) can throw
   // ERR_INVALID_STATE when cancelling a locked ReadableStream on idle
   // timeout. The error escapes as an uncaughtException because the
@@ -158,7 +259,9 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
     const themeToApply = typeof themeFlag === "string" && themeFlag ? themeFlag : "pitrix-matrix";
     try {
       const matrixPath = join(themesDir, "pitrix-matrix.json");
-      ctx.ui.setTheme(themeToApply === "pitrix-matrix" && existsSync(matrixPath) ? matrixPath : themeToApply);
+      ctx.ui.setTheme(
+        themeToApply === "pitrix-matrix" && existsSync(matrixPath) ? matrixPath : themeToApply,
+      );
     } catch {
       // Non-fatal — theme apply is best-effort
     }
@@ -213,20 +316,23 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
       return;
     }
 
-    // Coordinator must run inside herdr
-    if (store.role === "coordinator" && process.env.HERDR_ENV !== "1") {
-      ctx.ui.notify("Coordinator must run inside herdr (HERDR_ENV=1). Shutting down.", "error");
+    let runtimeKind: RuntimeKind = "none";
+    try {
+      runtimeKind = detectRuntime();
+      if (store.role === "coordinator" && runtimeKind === "none") {
+        throw new Error(
+          "Coordinator must run inside Herdr. Set PITRIX_RUNTIME=herdr to select it.",
+        );
+      }
+    } catch (error) {
+      ctx.ui.notify(`Pitrix runtime: ${String(error)}`, "error");
       ctx.shutdown();
       return;
     }
 
     // Clean up stale worker panes BEFORE starting the event listener,
     // so their close events don't flood the coordinator on startup.
-    if (
-      store.role === "coordinator" &&
-      process.env.HERDR_ENV === "1" &&
-      process.env.HERDR_WORKSPACE_ID
-    ) {
+    if (store.role === "coordinator" && runtimeKind === "herdr" && process.env.HERDR_WORKSPACE_ID) {
       try {
         // List panes and close stale workers synchronously
         const listRaw = execSync(`herdr api snapshot`, {
@@ -238,9 +344,13 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
         const panes = snap?.panes || [];
         const ws = process.env.HERDR_WORKSPACE_ID;
         const myPane = process.env.HERDR_PANE_ID;
+        // User-owned tabs (e.g. "don't close — frontend") are off-limits:
+        // never close their panes during startup cleanup.
+        const tabLabels = tabLabelMap(snap?.tabs);
         for (const p of panes) {
           if (p.workspace_id !== ws) continue;
           if (p.pane_id === myPane) continue;
+          if (isProtectedTabLabel(tabLabels.get(p.tab_id as string) || "")) continue;
           const status = p.agent_status;
           if (status === "working" || status === "idle") continue;
           try {
@@ -256,36 +366,17 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
 
     // Start Herdr real-time event listener AFTER stale cleanup so close
     // events from dead panes don't flood the coordinator.
-    if (
-      store.role === "coordinator" &&
-      process.env.HERDR_ENV === "1" &&
-      process.env.HERDR_WORKSPACE_ID
-    ) {
-      stopHerdrListener = startHerdrListener(pi, process.env.HERDR_WORKSPACE_ID);
+    if (store.role === "coordinator" && runtimeKind === "herdr" && process.env.HERDR_WORKSPACE_ID) {
+      stopHerdrListener = startHerdrListener(inbox, ctx, process.env.HERDR_WORKSPACE_ID);
       setListenerHandle(stopHerdrListener);
 
-      // Start periodic sit-rep timer — wakes coordinator every SITREP_INTERVAL_MS
-      // to check worker health and stale barriers. Only fires when coordinator
-      // is idle (done/open state), not during active work, compaction, or suspend.
-      sitRepTimer = setInterval(() => {
-        // Skip if coordinator is actively working or thinking
-        if (store.state === "thinking" || store.state === "working" || store.state === "on-hold") {
-          return;
-        }
-        // Skip if compaction is in progress — injection would race context rewrite
-        if (!inbox.canInject()) {
-          return;
-        }
-        // Skip if no tracked panes — nothing to sit-rep about
-        if (getTrackedPaneCount() === 0) {
-          return;
-        }
-        // Inject sit-rep as followUp (non-interrupting — waits for current turn)
-        pi.sendUserMessage(
-          "[pitrix-system] Periodic sit-rep: run pitrix_panes() and pitrix_status(tail=5). Check for: (1) zombie workers — working but no recent activity, (2) stale barriers — expired deadlines, (3) idle workers that could be reused or closed. Act on findings — close zombies, purge stale barriers, reassign idle workers. Don't just report.",
-          { deliverAs: "followUp" },
-        );
-      }, SITREP_INTERVAL_MS);
+      // Start periodic sit-rep timer — wakes the coordinator to check worker
+      // health and stale barriers. Fires only while coordination is in flight,
+      // and pauses itself once consecutive checks stop finding news. A
+      // delivered envelope is real activity: it restarts a paused timer.
+      sitRepEligible = true;
+      inbox.onInjected = () => notePitrixActivity();
+      armSitRepTimer(ctx);
     }
 
     // Auto-purge stale pitrix data on coordinator startup (fire-and-forget)
@@ -295,12 +386,46 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
           encoding: "utf-8",
           stdio: ["ignore", "pipe", "ignore"],
         }).trim();
-        const result = purgeStalePcodes(root, store.pitrixId, false);
+        const result = purgeStalePcodes(root, store.pitrixId, false, referencedPitrixIds(store));
         if (result.count > 0) {
           ctx.ui.notify(`Auto-purged ${result.count} stale pitrix(s) on startup`, "info");
         }
       } catch {
         // Non-fatal — git not available or purge failed
+      }
+    }
+
+    // Restore outstanding coordination state passively. Work journals are
+    // archives, not current task memory; papercuts are read on demand.
+    if (store.role === "coordinator") {
+      const parts: string[] = [];
+      if (store.obligations.length) {
+        parts.push(
+          `[pitrix-system] Outstanding obligations: ${store.obligations.map(o => o.id).join(", ")}`,
+        );
+      }
+      if (store.owed.length) {
+        parts.push(`[pitrix-system] Owed replies: ${store.owed.map(o => o.id).join(", ")}`);
+      }
+      if (store.barriers.length) {
+        parts.push(`[pitrix-system] Active barriers: ${store.barriers.map(b => b.id).join(", ")}`);
+      }
+      if (parts.length) {
+        setImmediate(() => {
+          // The coordination context (obligations, owed, barriers) rides as
+          // a collapsed pitrix-system message appended to context without
+          // triggering a turn. The next operator prompt supplies the turn
+          // that re-orients the coordinator.
+          pi.sendMessage(
+            {
+              customType: "pitrix-system",
+              content: parts.join("\n\n"),
+              display: true,
+              details: {},
+            },
+            { triggerTurn: false },
+          );
+        });
       }
     }
 
@@ -323,11 +448,22 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
     }
 
     // Set the terminal title so the role is visible in window lists and tmux
-    // status bars, even when the user is not in herdr.
-    ctx.ui.setTitle(
-      `pi · ${roleEmoji(store.role)} ${store.role ?? "worker"} · ${basename(ctx.cwd)}`,
-    );
-    setHerdrPaneLabel(store);
+    // status bars, even when the user is not in herdr. The leading "pitrix"
+    // is what distinguishes a pitrix session from a plain pi one at a glance.
+    const titleRole = `${roleEmoji(store.role)} ${store.role ?? "worker"}`;
+    ctx.ui.setTitle(`pitrix · ${titleRole} · ${basename(ctx.cwd)}`);
+    // A plain pi session and a fresh pitrix session render identically, and
+    // the role emoji alone does not say "pitrix". Stamp a persistent badge
+    // above the editor so the pane is identifiable before any work — or any
+    // worker panes — appear.
+    if (ctx.hasUI) {
+      ctx.ui.setWidget("pitrix-badge", [`📬 pitrix · ${titleRole}`], {
+        placement: "aboveEditor",
+      });
+    }
+    if (runtimeKind === "herdr") {
+      setHerdrPaneLabel(store);
+    }
 
     // Read-only roles keep inspection tools but cannot modify files. Runner
     // still needs bash for long-lived processes; coordinator does not.
@@ -359,15 +495,16 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
       // (§7.5, Errata 3): if drainInbox injected on its own here, its
       // idle-time inFlightSince write would gate out the deadline check for
       // a full heartbeat interval.
-      const parts: Injection[] = [];
-      await inbox.drainInbox(ctx, parts);
-      await inbox.checkDeadlines(ctx, parts);
-      inbox.inject(parts, ctx);
-      // Commit the drain's claimed/ → processed/ now that inject() has
-      // safely queued the messages — if we crash after inject(), pi
-      // handles its own internal queue; the adapter-level concern is the
-      // file move from claimed/ to processed/.
-      await inbox.finalizeDrain();
+      const batch = createInjectBatch();
+      await inbox.drainInbox(ctx, batch);
+      await inbox.checkDeadlines(ctx, batch);
+      // inject() runs the batch's commits (finalizeDrain, deadline persist)
+      // itself, and only after the send actually queues — a gate flip that
+      // buffers the batch leaves the envelopes claimed and the nudges
+      // un-persisted, so nothing is marked delivered from RAM.
+      inbox.inject(batch.parts, ctx, async () => {
+        for (const commit of batch.onDelivered) await commit();
+      });
     });
   });
 
@@ -386,10 +523,9 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
   });
 
   pi.on("session_shutdown", async event => {
-    if (sitRepTimer) {
-      clearInterval(sitRepTimer);
-      sitRepTimer = null;
-    }
+    stopSitRepTimer();
+    sitRepEligible = false;
+    sitRepCtx = null;
     process.off("uncaughtException", streamGuard);
     if (stopHerdrListener) {
       stopHerdrListener.stop();
@@ -397,6 +533,19 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
       setListenerHandle(null);
     }
     if (active) await store.shutdown(event.reason);
+  });
+
+  pi.on("input", async event => {
+    if (!active) return { action: "continue" as const };
+    // Extension-sourced input is pitrix's own machinery (envelope injections,
+    // system prompts) — the operator-activity signal is for humans and RPC
+    // clients only.
+    if (event.source !== "extension") {
+      // The operator is back: give an idle or self-paused sit-rep timer a
+      // fresh baseline and let it check again.
+      notePitrixActivity();
+    }
+    return { action: "continue" as const };
   });
 
   pi.on("turn_start", async (_event, ctx) => {
@@ -456,14 +605,6 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
       }
     }
 
-    if (
-      journalMode(pi, path.join(ctx.cwd, ".pitrix", "models.json")) === "turn" &&
-      shouldJournal(store, toolUsedThisTurn, "turn")
-    ) {
-      const sf = ctx.sessionManager.getSessionFile();
-      if (sf) store.forkJournal(sf);
-    }
-
     // The turn boundary is the documented "Open" moment — pick up anything
     // the watcher couldn't deliver while the injection gate was closed.
     await inbox.drainInbox(ctx);
@@ -477,22 +618,6 @@ export function registerLifecycle(pi: ExtensionAPI, store: PitrixStore, inbox: I
     // consecutive silent runs — that's what makes the streak>=2 escalation
     // in turn_end's guard reachable at all.
     store.owedNudgePending = false;
-    const mode = journalMode(pi, path.join(ctx.cwd, ".pitrix", "models.json"));
-    const write =
-      mode === "done"
-        ? shouldJournal(store, toolUsedThisTurn, "done")
-        : mode === "turn" && shouldJournal(store, toolUsedThisTurn, "run-end");
-    if (write) {
-      const sf = ctx.sessionManager.getSessionFile();
-      if (sf) store.forkJournal(sf);
-    }
-
-    // Auto-compact if journal grew past threshold. Fire-and-forget. Only
-    // at run end — not per turn — to avoid racing the normal journal writes.
-    if (journalMode(pi, path.join(ctx.cwd, ".pitrix", "models.json")) !== "off") {
-      const sf = ctx.sessionManager.getSessionFile();
-      if (sf) store.compactJournal(sf);
-    }
 
     // Messages steered from agent_end handlers are still consumed: pi checks
     // its queues once more after these handlers settle and continues the run.

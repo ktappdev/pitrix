@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { PitrixStore, Envelope, Urgency } from "./core/types";
-import { STALE_MS, DEFAULT_OBLIGATION_DEADLINE_MS } from "./core/types";
-import { mintEnvelopeId } from "./core/ids";
+import { STALE_MS, DEFAULT_OBLIGATION_DEADLINE_MS, SETTLED_RING_MAX } from "./core/types";
+import { mintEnvelopeId, sameEnvelopeId } from "./core/ids";
 import { nowIso } from "./core/time";
 
 /** The messaging engine (PROTOCOL-FORMALISM.md §§6–9): envelope sends and
@@ -68,17 +68,21 @@ export interface Inbox {
   /** Bookkeeping for one envelope (debts, barriers) — returns the
    *  injection parts; the caller batches them into one inject(). */
   deliver(msg: Envelope, ctx: ExtensionContext): Promise<Injection[]>;
-  /** Drain queued envelopes. Standalone (no `collect`) it injects its own
-   *  batch; when the heartbeat passes a shared `collect` array it pushes its
-   *  parts there instead, so both heartbeat sources ship in one inject(). */
-  drainInbox(ctx: ExtensionContext, collect?: Injection[]): Promise<void>;
+  /** Drain queued envelopes. Standalone (no `batch`) it injects its own
+   *  batch and commits its claimed envelopes only after that send. When the
+   *  heartbeat passes a shared `batch`, it pushes parts and its commit into
+   *  it instead, so both heartbeat sources ship in one inject(). */
+  drainInbox(ctx: ExtensionContext, batch?: InjectBatch): Promise<void>;
   isTargetLive(to: string): Promise<boolean>;
   /** Called from the heartbeat: a one-time reminder per overdue obligation
-   *  or barrier. With `collect`, pushes parts into the shared batch. */
-  checkDeadlines(ctx: ExtensionContext, collect?: Injection[]): Promise<void>;
+   *  or barrier. With `batch`, pushes parts and their persist commit into the
+   *  shared coalescing batch instead of injecting. */
+  checkDeadlines(ctx: ExtensionContext, batch?: InjectBatch): Promise<void>;
   /** Push parts into this session as ONE user message (steer if any part is
-   *  urgency=high). */
-  inject(parts: Injection[], ctx: ExtensionContext): void;
+   *  urgency=high). Returns true only after the send API queues the batch; a
+   *  held batch stays in memory until the gate opens and is not durable.
+   *  `onDelivered` runs at most once, only after an actual send. */
+  inject(parts: Injection[], ctx: ExtensionContext, onDelivered?: () => Promise<void>): boolean;
   /** Commit staged messages from claimed/ to processed/ — call after the
    *  caller's inject() has safely queued the drained messages. */
   finalizeDrain(): Promise<void>;
@@ -97,6 +101,20 @@ export interface Inbox {
   onInject?: (parts: Injection[], ctx: ExtensionContext) => void;
 }
 
+/** A coalesced heartbeat batch: parts gathered from the drain and deadline
+ *  sources, plus the commit callbacks that must run only after the batch
+ *  actually reaches the send API. Carries commits so a gate flip that
+ *  buffers the batch also defers its finalize/persist side effects. */
+export interface InjectBatch {
+  parts: Injection[];
+  onDelivered: (() => Promise<void>)[];
+}
+
+/** Create an empty coalescing batch for one heartbeat tick. */
+export function createInjectBatch(): InjectBatch {
+  return { parts: [], onDelivered: [] };
+}
+
 export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
   // --- injection gate ----------------------------------------------------
   // pi.sendUserMessage during a run queues safely (pi drains its queues at
@@ -110,6 +128,15 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
   // turn boundaries, and the heartbeat.
   let inFlightSince: number | null = null;
   let compactingSince: number | null = null;
+  // Batches the gate held (or a send that threw) wait here, in memory, until
+  // the retry timer, a turn boundary, or the heartbeat can ship them. Parts
+  // with claimed envelopes behind them are still durable in claimed/; injected
+  // parts with no envelope (a pane-death notice, a deadline nudge) exist only
+  // in this buffer until they are sent.
+  let pendingParts: Injection[] = [];
+  let pendingCtx: ExtensionContext | undefined;
+  let pendingRetry: NodeJS.Timeout | undefined;
+  let pendingDelivered: (() => Promise<void>)[] = [];
   let _onInjected: ((parts: Injection[]) => void) | undefined;
   let _onInject: ((parts: Injection[], ctx: ExtensionContext) => void) | undefined;
 
@@ -120,18 +147,77 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
     return true;
   }
 
-  function inject(parts: Injection[], ctx: ExtensionContext): void {
-    if (parts.length === 0) return;
+  /** Retry a held batch once the gate's grace window lapses. Timer is
+   *  unref'd so a held batch never keeps the process (or a test) alive. */
+  function schedulePendingRetry(): void {
+    if (pendingRetry) return;
+    pendingRetry = setTimeout(() => {
+      pendingRetry = undefined;
+      if (pendingParts.length === 0 || !pendingCtx) return;
+      inject([], pendingCtx);
+    }, INJECTION_GRACE_MS);
+    pendingRetry.unref();
+  }
+
+  function inject(
+    parts: Injection[],
+    ctx: ExtensionContext,
+    onDelivered?: () => Promise<void>,
+  ): boolean {
+    if (parts.length === 0 && pendingParts.length === 0) {
+      if (onDelivered) void onDelivered();
+      return true;
+    }
+    if (!canInject()) {
+      pendingParts.push(...parts);
+      pendingCtx ??= ctx;
+      if (onDelivered) pendingDelivered.push(onDelivered);
+      schedulePendingRetry();
+      return false;
+    }
+
+    const batch = pendingParts.length > 0 ? [...pendingParts, ...parts] : parts;
+    const batchCtx = pendingCtx ?? ctx;
+    const delivered = onDelivered ? [...pendingDelivered, onDelivered] : pendingDelivered;
     // One coalesced message per batch (§7.5): a high-urgency part anywhere
     // makes the whole batch steer; low parts just arrive a little earlier
     // than they had to, which is harmless.
-    const steer = parts.some(p => p.urgency === "high");
-    if (ctx.isIdle?.() ?? false) inFlightSince = Date.now();
-    pi.sendUserMessage(parts.map(p => p.text).join("\n\n"), {
-      deliverAs: steer ? "steer" : "followUp",
-    });
-    _onInjected?.(parts);
-    _onInject?.(parts, ctx);
+    const steer = batch.some(p => p.urgency === "high");
+    if (batchCtx.isIdle?.() ?? false) inFlightSince = Date.now();
+    try {
+      pi.sendUserMessage(batch.map(p => p.text).join("\n\n"), {
+        deliverAs: steer ? "steer" : "followUp",
+      });
+    } catch (error) {
+      // Retain the whole batch plus its finalizers: a throw (e.g. "Agent is
+      // already processing") drops nothing on the floor.
+      pendingParts = [...batch];
+      pendingCtx = batchCtx;
+      pendingDelivered = delivered;
+      if (process.env.NODE_ENV !== "production") {
+        console.error("[pitrix] inbox.inject failed; retaining buffered batch", error);
+      }
+      schedulePendingRetry();
+      return false;
+    }
+
+    // Cleared only after a successful send, so a throw above cannot lose the
+    // accumulated batch.
+    pendingParts = [];
+    pendingCtx = undefined;
+    pendingDelivered = [];
+    if (pendingRetry) clearTimeout(pendingRetry);
+    pendingRetry = undefined;
+    _onInjected?.(batch);
+    _onInject?.(batch, batchCtx);
+    for (const commit of delivered) {
+      void commit().catch(error => {
+        if (process.env.NODE_ENV !== "production") {
+          console.error("[pitrix] inbox: post-injection commit failed", error);
+        }
+      });
+    }
+    return true;
   }
 
   function noteCompactionStart(): void {
@@ -140,11 +226,13 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
 
   function noteCompactionEnd(): void {
     compactingSince = null;
+    if (pendingParts.length > 0 && pendingCtx) inject([], pendingCtx);
   }
 
   function noteRunStarted(): void {
     inFlightSince = null;
     compactingSince = null;
+    if (pendingParts.length > 0 && pendingCtx) inject([], pendingCtx);
   }
 
   async function isTargetLive(to: string): Promise<boolean> {
@@ -203,9 +291,12 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
       // unrelated owed entry must not discharge it: the owed record stays put
       // so pitrix_status and the owed-reply nudge keep surfacing it.
       // (pitrix_send layers a soft warning on top; this is the real gate.)
-      const owedMatch = store.owed.find(o => o.id === opts.re);
+      // Id correlation is prefix-tolerant (sameEnvelopeId): a reply echoing
+      // the bare ULID names the same envelope as its `<from>/<ulid>` form.
+      const reId = opts.re;
+      const owedMatch = store.owed.find(o => sameEnvelopeId(o.id, reId));
       if (owedMatch && owedMatch.from === to) {
-        store.owed = store.owed.filter(o => o.id !== opts.re);
+        store.owed = store.owed.filter(o => !sameEnvelopeId(o.id, reId));
         await store.persist();
       }
     }
@@ -246,6 +337,16 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
     return missing;
   }
 
+  /** Remember that `id` has received at least one reply, deduped and
+   *  bounded to the last SETTLED_RING_MAX ids. Lets pitrix_wait (armed AFTER
+   *  the reply landed) tell "a reply already arrived — you just haven't seen
+   *  it yet" apart from "nothing has ever answered this id". */
+  function recordSettled(id: string): void {
+    const rest = store.settled.filter(s => !sameEnvelopeId(s.id, id));
+    rest.push({ id, settledAt: nowIso() });
+    store.settled = rest.slice(-SETTLED_RING_MAX);
+  }
+
   /** Resolve any barriers waiting on this envelope id. Returns "resolved"
    *  notices (and any barrier payload messages, §12.1) to fold into the same
    *  wake-up as the envelope, rather than firing separate injections. */
@@ -254,11 +355,11 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
     const notes: string[] = [];
     const payloads: Injection[] = [];
     for (const b of store.barriers) {
-      if (!b.pending.includes(re)) {
+      const pending = b.pending.filter(id => !sameEnvelopeId(id, re));
+      if (pending.length === b.pending.length) {
         remaining.push(b);
         continue;
       }
-      const pending = b.pending.filter(id => id !== re);
       const done = b.mode === "any" || pending.length === 0;
       if (done) {
         notes.push(
@@ -298,11 +399,15 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
       // pitrix the debt was recorded against may clear it (or resolve the
       // barriers armed over it, §12.1). A misdirected reply whose `re`
       // merely collides with someone else's obligation renders as a plain
-      // note and leaves the ledger and barriers untouched.
-      const obMatch = store.obligations.find(o => o.id === msg.re);
+      // note and leaves the ledger and barriers untouched. A reply echoing
+      // a bare ULID (no `<from>/` prefix) names the same envelope and counts
+      // — agents echo these ids by hand (sameEnvelopeId).
+      const reId = msg.re;
+      const obMatch = store.obligations.find(o => sameEnvelopeId(o.id, reId));
       if (!obMatch || obMatch.to === msg.from) {
-        store.obligations = store.obligations.filter(o => o.id !== msg.re);
-        const resolved = resolveBarriers(msg.re);
+        store.obligations = store.obligations.filter(o => !sameEnvelopeId(o.id, reId));
+        recordSettled(reId);
+        const resolved = resolveBarriers(reId);
         barrierNotes = resolved.notes;
         parts.push(...resolved.payloads);
       }
@@ -332,12 +437,21 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
   /** Ship a gathered batch: push into the heartbeat's shared array when one is
    *  given (so all sources coalesce into a single inject() per tick, §7.5),
    *  otherwise inject it now (the standalone watcher/turn/command call sites). */
-  function emit(parts: Injection[], ctx: ExtensionContext, collect?: Injection[]): void {
-    if (collect) collect.push(...parts);
-    else inject(parts, ctx);
+  function emit(
+    parts: Injection[],
+    ctx: ExtensionContext,
+    batch?: InjectBatch,
+    onDelivered?: () => Promise<void>,
+  ): void {
+    if (batch) {
+      batch.parts.push(...parts);
+      if (onDelivered) batch.onDelivered.push(onDelivered);
+    } else {
+      inject(parts, ctx, onDelivered);
+    }
   }
 
-  async function drainInbox(ctx: ExtensionContext, collect?: Injection[]): Promise<void> {
+  async function drainInbox(ctx: ExtensionContext, batch?: InjectBatch): Promise<void> {
     // On Hold means "don't wake me": messages stay queued until resume.
     if (store.state === "on-hold") return;
     // §7.7 declare-and-shrink: never claim an envelope we can't deliver in
@@ -350,15 +464,14 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
     for (const msg of messages) {
       parts.push(...(await deliver(msg, ctx)));
     }
-    emit(parts, ctx, collect);
-    // Standalone path: inject() is synchronous (pi.sendUserMessage is queued
-    // before this returns), so finalize here. Collect path: the heartbeat
-    // caller finalizes after its own inject() — committing now would
-    // archive messages that haven't been injected yet.
-    if (!collect) await store.adapter.finalizeDrain(store.pitrixId);
+    // Committing claimed/ → processed/ is deferred to the actual send: if the
+    // gate buffers this batch, the envelopes stay claimed (durable) and a
+    // crash recovers them from claimed/ rather than losing them. Finalizing
+    // here would mark delivered a batch still sitting in RAM.
+    emit(parts, ctx, batch, () => store.adapter.finalizeDrain(store.pitrixId));
   }
 
-  async function checkDeadlines(ctx: ExtensionContext, collect?: Injection[]): Promise<void> {
+  async function checkDeadlines(ctx: ExtensionContext, batch?: InjectBatch): Promise<void> {
     if (!canInject()) return; // nudges re-arm on a later heartbeat tick
     const now = Date.now();
     const parts: Injection[] = [];
@@ -436,8 +549,11 @@ export function createInbox(store: PitrixStore, pi: ExtensionAPI): Inbox {
     if (liveBarriers.length !== store.barriers.length) store.barriers = liveBarriers;
 
     if (parts.length === 0) return;
-    if (mutated) await store.persist();
-    emit(parts, ctx, collect);
+    // Persisting nudged=true is deferred to the actual send for the same
+    // reason as the drain commit: a gate flip that buffers the nudge text
+    // must not persist the flag, or a crash before flush loses the nudge
+    // permanently (flag set, never re-armed).
+    emit(parts, ctx, batch, mutated ? () => store.persist() : undefined);
   }
 
   return {

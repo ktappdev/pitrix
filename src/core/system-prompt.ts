@@ -59,6 +59,7 @@ const LINK_RULES = loadPromptFile("link.md");
 const KEYMAKER_RULES = loadPromptFile("keymaker.md");
 const MEROVINGIAN_RULES = loadPromptFile("merovingian.md");
 const COMMUNICATION_MODEL = loadPromptFile("communication-model.md");
+const PAPERCUT_RULES = loadPromptFile("papercuts.md");
 
 const SUBTYPE_PROMPTS: Record<WorkerSubtype, string> = {
   tank: TANK_RULES,
@@ -149,18 +150,21 @@ function stripFrontmatter(override: string): string {
 }
 
 /** Substitute placeholders in the communication model template.
- *  Placeholders: {{pitrixId}}, {{displayRole}}, {{parentLine}}, {{roleBlock}} */
+ *  Placeholders: {{pitrixId}}, {{displayRole}}, {{parentLine}}, {{roleBlock}},
+ *  {{journalGuidance}} */
 function buildCommunicationModel(
   pitrixId: string,
   displayRole: string,
   parent: string | null,
   roleBlock: string,
+  journalGuidance: string,
 ): string {
   const parentLine = parent ? `, child of **${parent}**` : "";
   return COMMUNICATION_MODEL.replace("{{pitrixId}}", pitrixId)
     .replace("{{displayRole}}", displayRole)
     .replace("{{parentLine}}", parentLine)
-    .replace("{{roleBlock}}", roleBlock);
+    .replace("{{roleBlock}}", roleBlock)
+    .replace("{{journalGuidance}}", journalGuidance);
 }
 
 // ── Main export ─────────────────────────────────────────────────────
@@ -198,7 +202,7 @@ export function threadModelPrompt(data: PitrixData): string {
           overrideBody
         : overrideBody;
 
-    return buildCommunicationModel(pitrixId, displayRole, parent, roleBlock);
+    return buildCommunicationModel(pitrixId, displayRole, parent, roleBlock, PAPERCUT_RULES);
   }
 
   let roleBlock = "";
@@ -211,5 +215,5 @@ export function threadModelPrompt(data: PitrixData): string {
       .join("\n\n");
   }
 
-  return buildCommunicationModel(pitrixId, displayRole, parent, roleBlock);
+  return buildCommunicationModel(pitrixId, displayRole, parent, roleBlock, PAPERCUT_RULES);
 }

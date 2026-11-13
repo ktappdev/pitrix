@@ -2,7 +2,7 @@
 
 A communication model for independent threads that need to coordinate work, share state, and converse — without losing context or forking their history.
 
-The **protocol itself is specified in [PROTOCOL-FORMALISM.md](PROTOCOL-FORMALISM.md)** (Postbox — the Pitrix Messaging Protocol, currently Rev 8): the envelope format, the three channels (mailbox/presence/journal), the debt ledger, conformance classes, and the local-fs binding. That document is the design-of-record; this one covers how the pi extension (and its companion standalone scripts) implement it — client behavior, engineering tradeoffs, and code structure — as of **v0.3.2**.
+The **protocol itself is specified in [PROTOCOL-FORMALISM.md](PROTOCOL-FORMALISM.md)** (Postbox — the Pitrix Messaging Protocol, currently Rev 8): the envelope format, the three channels (mailbox/presence/journal — the journal channel is now papercuts), the debt ledger, conformance classes, and the local-fs binding. That document is the design-of-record; this one covers how the pi extension (and its companion standalone scripts) implement it — client behavior, engineering tradeoffs, and code structure — as of **v0.3.2**.
 
 ---
 
@@ -15,7 +15,7 @@ src/
   state.ts            PitrixStore: identity, heartbeat, watcher, persistence
   lifecycle.ts         opt-in gate + pi event hooks (session_start/turn_start/...)
   inbox.ts            the messaging engine: send/deliver/drain/barriers/injection gate
-  journal.ts          journal fork prompt, cadence policy, spawn plumbing
+  journal.ts          read-only archive reader for pre-papercut work journals
   commands.ts         human-facing /pitrix-* slash commands
   core/
     types.ts          Envelope, Obligation, OwedReply, Barrier, StateFile, PitrixStore
@@ -26,7 +26,8 @@ src/
   tools/
     index.ts            registers all pitrix_* tools
     messaging.ts         pitrix_send, pitrix_wait
-    introspection.ts     pitrix_status, pitrix_list, pitrix_journal
+    introspection.ts     pitrix_status, pitrix_list
+    journal.ts           pitrix_journal (shared papercut log)
     control.ts            pitrix_suspend, pitrix_resume
     shared.ts             err() helper
   adapter/
@@ -116,9 +117,9 @@ No hard interrupt mid-Thinking or mid-Working. Messages queue for the next Open.
 
 ## The PitrixStore + StorageAdapter abstraction
 
-`src/state.ts`'s `createPitrixStore()` is the single mutable object every other module reads and writes (`PitrixStore extends PitrixData`, `src/core/types.ts`): identity (`pitrixId`, `parent`, `role`), the current `state`, the three durable ledgers (`obligations`, `owed`, `barriers`), plus in-memory-only bookkeeping for the nudge and journal-cadence gates (`owedNudgePending`, `owedSilentStreak`, `lastJournalSignature`, `lastJournalAt`, `journalDebt`). It owns the heartbeat (`setInterval`, `HEARTBEAT_MS = 20_000`) and the inbox watcher subscription, and every mutation goes through `persist()`, which serializes a `StateFile` through `store.adapter.savePitrixState`.
+`src/state.ts`'s `createPitrixStore()` is the single mutable object every other module reads and writes (`PitrixStore extends PitrixData`, `src/core/types.ts`): identity (`pitrixId`, `parent`, `role`), the current `state`, the three durable ledgers (`obligations`, `owed`, `barriers`), plus in-memory-only bookkeeping for the silent-debtor nudge (`owedNudgePending`, `owedSilentStreak`). It owns the heartbeat (`setInterval`, `HEARTBEAT_MS = 20_000`) and the inbox watcher subscription, and every mutation goes through `persist()`, which serializes a `StateFile` through `store.adapter.savePitrixState`.
 
-All actual I/O is delegated to a `StorageAdapter` (`src/adapter/types.ts`) — a **domain-shaped** interface (`loadPitrixState`/`savePitrixState`/`listPcodes`/`threadExists`/`enqueueMessage`/`drainInbox`/`watchInbox`), not a generic filesystem shim. That's deliberate: it has to map cleanly onto both a local directory tree and a backend whose durable state is RPC-addressed per-key (Restate), and there's no timer/wake member on the interface at all — a delayed delivery is just an envelope carrying `deliverAfter`, held by whichever backend stores it until due. An optional `JournalAdapter` extension (`appendJournal`/`readJournal`) is layered on top (`PitrixAdapter = StorageAdapter & Partial<JournalAdapter>`); backends that skip it simply have no journal channel and callers degrade gracefully (`readJournal` returns `undefined`, `forkJournalEntry` no-ops).
+All actual I/O is delegated to a `StorageAdapter` (`src/adapter/types.ts`) — a **domain-shaped** interface (`loadPitrixState`/`savePitrixState`/`listPcodes`/`threadExists`/`enqueueMessage`/`drainInbox`/`watchInbox`), not a generic filesystem shim. That's deliberate: it has to map cleanly onto both a local directory tree and a backend whose durable state is RPC-addressed per-key (Restate), and there's no timer/wake member on the interface at all — a delayed delivery is just an envelope carrying `deliverAfter`, held by whichever backend stores it until due. An optional `JournalAdapter` extension (`appendJournal`/`readJournal`) is layered on top (`PitrixAdapter = StorageAdapter & Partial<JournalAdapter>`); it now only serves the read-only archive path — nothing appends to a work journal any more.
 
 `--pitrix-storage <local|restate>` (default `local`) selects the backend via a two-entry factory registry (`src/adapter/registry.ts`); adding a backend means writing one factory function and adding one line there — nothing else in `src/` changes.
 
@@ -127,7 +128,7 @@ All actual I/O is delegated to a `StorageAdapter` (`src/adapter/types.ts`) — a
 ```
 .pitrix/threads/<id>/
   state.json          presence + client state (write-temp+rename)
-  journal.md            append-only journal stream
+  journal.md            pre-papercut work journal (read-only archive)
   inbox/                 one envelope per file, filename = id's ULID tail
   inbox/processed/         claimed envelopes, GC'd after PROCESSED_TTL_MS
   inbox.tmp/               enqueue staging (same filesystem as inbox/)
@@ -208,37 +209,18 @@ So `canInject()` returns `false` (and every drain call is a no-op — envelopes 
 
 ---
 
-## Journal
+## Papercuts, not a work journal
 
-The journal is the pitrix's own account of its state, written by a fork of the pitrix itself after each turn. It is one of the protocol's two observability channels (spec §8); everything below is how this client produces it.
+There is no per-pitrix work journal any more: no fork of the pitrix, no cadence gate, no compaction. What the crew records is **friction** — a missing tool, a flag that did not behave as documented, a harness bug that cost time — in one shared log at `.pitrix/issues.md` (`bin/issue-journal.mjs`).
 
-**Self-written** — the fork has access to the pitrix's full reasoning, thinking blocks, and context. More accurate than external observation, which can only infer from tool calls.
+- **Report** (`pitrix_journal(action="report", title, area, problem, impact, workaround?, help?)`) allocates the next `PC-###` id, or bumps the repeat count of an open issue with the same title and area. Agents write these at the end of a run, never mid-task, and never with credentials.
+- **Read** (`action="list"`, default) filters by `status` (`open`/`solved`/`all`) or a single `id`.
+- **Archive** (`action="archive", id="<pitrix-id>"`) still reads a `journal.md` written by an older build, read-only, so pre-change threads keep their history. `src/journal.ts` is now only that reader plus the compaction helper used for display.
+- **Resolution is human-only.** `/pitrix-journal solve PC-001 [note]` or `pitrix-cli.mjs journal solve PC-001 [note]`. An agent cannot mark its own papercut solved.
 
-**Non-interrupting** — the fork runs in the background after `turn_end` (`forkJournalEntry`, `src/journal.ts`). The main pitrix never pauses.
+The point is scope: a workaround invented by one worker dies with that worker, while a papercut is visible to every later run in the project.
 
-**Not a pitrix** — the fork runs with `--no-extensions`. Without that, an installed pitrix would load inside the fork too, mint a ghost pitrix identity (it has no `--pitrix-id`), pollute `.pitrix/threads/` — and fork its own journal at its own turn's end, chaining forever. `piSelfCommand()` picks the right re-invocation for the running process (node-launched installs re-invoke `execPath entryScript`; standalone `pi` binaries re-invoke `execPath` directly) so the fork works the same across npm/volta/standalone installs, including Windows shims.
-
-**Format:**
-
-```
-Working on: auth module
-Done: read spec, created /lib/auth.ts with JWT + refresh tokens
-Doing: writing tests — two edge cases failing, investigating token expiry
-Next: once tests pass, move to middleware layer
-Blockers: none
-```
-
-Checked once per turn — but most turns don't actually fork. Three gates, in order (`shouldJournal()`, `src/journal.ts`):
-
-1. **News gate** — a turn with no tool call that also left state, obligations, and barriers unchanged is a pure "still waiting" restatement, and is skipped (`journalSignature()` fingerprints `state|obligation-ids|barrier-ids`).
-2. **Rate limit** — tool-using turns on the same task journal at most once per `JOURNAL_MIN_INTERVAL_MS` (2 minutes) — a long run of quick tool turns used to produce one near-duplicate entry, and one forked model call, per turn. Structural changes — a new obligation or barrier, the things teammates key off — bypass the limit and journal immediately. A rate-limited turn sets `journalDebt = true`, and `agent_end` pays it with one wrap-up fork, so the final state of a run is always captured exactly once.
-3. **Duplicate discard** — a freshly generated entry whose `Working on`/`Done` lines exactly match the previous entry's is discarded even after forking (`isDuplicateOfLastEntry`, compared against the adapter's `readJournal`).
-
-`--pitrix-journal` (`turn` default / `done` / `off`) and `--pitrix-journal-model` (default: the pitrix's own model — a pinned model must resolve on the machine running the fork, or journaling silently fails) are the two knobs (`src/index.ts` flags, read via `journalMode()`/`store.forkJournal()`).
-
-Journal generation throttling is client-private policy: the protocol only sees appends (spec §8.3 — writes are idempotent on id; the guards exist because each entry costs a forked model call, not because the channel needs protecting).
-
----
+Why the old channel is gone: the fork journal cost one model call per run (two when a rate-limited turn paid its debt at `agent_end`), inherited the coordinator's context to summarize itself, and produced prose that no process could act on. Friction reports are structured, cheap, and read by the thing that fixes them.
 
 ## The tool surface
 
@@ -248,9 +230,9 @@ Registered in three groups by `src/tools/index.ts` — five protocol tools (spec
 | ---------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pitrix_send`    | `messaging.ts`     | Send to one id / comma list / `*` / `role:<role>`; `expects`, `re`, `urgency`, `deliverAfterSeconds`, `deadlineSeconds`, and an optional `wait` that arms a barrier inline |
 | `pitrix_wait`    | `messaging.ts`     | Arm a standalone barrier over a set of envelope ids, with an optional `mode`, `deadlineSeconds`, and resolution `message` payload                                          |
-| `pitrix_status`  | `introspection.ts` | This pitrix's own id/role/state/status/barriers/obligations/owed + latest journal — the recovery path after a compaction                                                   |
+| `pitrix_status`  | `introspection.ts` | This pitrix's own id/role/state/status/barriers/obligations/owed + open papercut count — the recovery path after a compaction                                              |
 | `pitrix_list`    | `introspection.ts` | Every known pitrix's summary (state/status/role/parent/load counts/lastSeen)                                                                                               |
-| `pitrix_journal` | `introspection.ts` | Read any pitrix's journal (including your own), with optional `tail`/`lookbackMinutes` filtering                                                                           |
+| `pitrix_journal` | `tools/journal.ts` | The shared papercut log: `action="report"` files tool/harness friction, `list` (default) reads it, `archive` reads a pre-papercut work journal                             |
 | `pitrix_suspend` | `control.ts`       | Enter On Hold (client-local, not protocol surface — §14/A.5); inbox queues until resume                                                                                    |
 | `pitrix_resume`  | `control.ts`       | Leave On Hold back to Open, draining the queued inbox                                                                                                                      |
 
@@ -283,7 +265,7 @@ Because the MCP server and the hook both claim from the same inbox by atomic ren
 
 Implemented as a pi coding-agent extension. pi's `ExtensionAPI` provides no native cross-process primitive (no session registry, no send-by-ID, no built-in watcher) — every delivery call (`pi.sendMessage`/`pi.sendUserMessage`) only injects into the _calling_ process's own conversation. The extension builds the harness itself, entirely natively, using primitives pi does expose: `registerFlag`/`getFlag` for pitrix identity, `session_start`/`session_shutdown` lifecycle hooks, and Node's own `fs.watch`/atomic rename.
 
-**Opt-in gate**: `src/lifecycle.ts` keeps `active = false` for any session that neither passes `--pitrix-id` nor already has a `pitrix-identity` custom entry in its own session history. Every handler no-ops while inactive, and `session_start` explicitly strips `pitrix_*` from the active tool set — so an unrelated pi session (including forked children, which never inherit participation because journal forks run `--no-extensions`) never gets a `.pitrix/` dir, a random identity, the tools, or the system-prompt block.
+**Opt-in gate**: `src/lifecycle.ts` keeps `active = false` for any session that neither passes `--pitrix-id` nor already has a `pitrix-identity` custom entry in its own session history. Every handler no-ops while inactive, and `session_start` explicitly strips `pitrix_*` from the active tool set — so an unrelated pi session (including forked children, which never inherit participation: a `parentSession` header marks a fork as not a pitrix) never gets a `.pitrix/` dir, a random identity, the tools, or the system-prompt block.
 
 **Liveness**: each running pitrix heartbeats its own `state.json` every 20s (`HEARTBEAT_MS`); any reader treats a pitrix as effectively stopped once `lastSeen` is older than 60s (`STALE_MS`), regardless of the stored `status` field — this is how a hard-killed process (`session_shutdown` never fires on `kill -9`) gets detected. This is the spec's one presence rule that binds every reader (§8.2), and it applies verbatim regardless of storage backend — `toSummary()` (`core/types.ts`) is the one shared implementation, reused by both adapters' `listPcodes()`.
 
@@ -316,13 +298,13 @@ Implemented as a pi coding-agent extension. pi's `ExtensionAPI` provides no nati
 
 Verified by reading the implementation, not exhaustively tested. Listed so they're a documented tradeoff rather than a silent surprise.
 
-- **Fork identity inheritance** (spec A.1): a user-made `pi --fork` of a participating session copies the session history including the pitrix-identity entry, so the fork wakes up believing it is the same pitrix as its parent (two processes, one id). The journal fork is immune (`--no-extensions`); the general case needs an init-time check (same id + fresh `lastSeen` + different pid → deactivate or re-mint). Open.
+- **Fork identity inheritance** (spec A.1): a user-made `pi --fork` of a participating session copies the session history including the pitrix-identity entry, so the fork wakes up believing it is the same pitrix as its parent (two processes, one id). The extension refuses to reactivate a session whose header carries `parentSession`, so a fork does not become the parent pitrix; the remaining case is two live processes that both launch with the same `--pitrix-id`, which needs an init-time check (same id + fresh `lastSeen` + different pid → deactivate or re-mint). Open.
 - **Meeting exclusivity is advisory.** There is no lock: a busy peer says "busy" and the requester retries later. Two threads that request a meeting with each other simultaneously will each see the other's request at their next opening and sort it out conversationally — nothing deadlocks, but nothing enforces a rendezvous either.
 - **No automated test coverage yet for**: the CLI `delete` command and the CLI's live loops (`watch`/`tail`). The CLI's `status`/`list`/`send`/`inbox` are covered in `test/unit.test.ts`, including the full CLI↔extension interop loop.
 - **`bin/pitrix-cli.mjs` only ever sees the `local` storage backend** — it speaks the file binding directly and doesn't go through `StorageAdapter`, so threads running with `--pitrix-storage restate` are invisible to it. Giving it Restate awareness would mean either duplicating `RestateAdapter`'s logic into a zero-dependency script or accepting a dependency it was deliberately designed without — not resolved, flagged as a real gap.
 - **A Restate `deliverDue` self-check can't be un-armed** — the public client API has no "cancel a delayed send" call, so the invocation still fires at the original time; it no-ops if the envelope was already drained. Functionally correct (nothing visibly happens) but not a true cancellation at the infrastructure level.
 - **`watchInbox` on the Restate backend polls every 2s** instead of getting an instant local `fs.watch` notification — live-delivery latency is worse, though cold-start durability (the guarantee that actually matters) is unaffected.
 - **The §7.7 residual loss window**: an envelope claimed by a process that crashes inside the single drain-and-inject tick is moved to `processed/` but never seen by the model. This is the protocol's one declared loss window (spec §7.7, Erratum 5) — inspectable in `processed/`, upgradeable later via peek/ack in Layer 0.
-- **The three Errata-6 discharge gates are independently maintained** (`src/inbox.ts`, `bin/postbox-mcp.mjs`, `bin/postbox-hook.mjs`) rather than a single shared implementation — a consequence of the zero-dependency design of the `bin/` scripts (see Repo layout above). A future protocol-level ledger change has to be ported to all three by hand; nothing currently enforces they stay in sync beyond code review and `journalFingerprint`-style comments cross-referencing each other.
+- **The three Errata-6 discharge gates are independently maintained** (`src/inbox.ts`, `bin/postbox-mcp.mjs`, `bin/postbox-hook.mjs`) rather than a single shared implementation — a consequence of the zero-dependency design of the `bin/` scripts (see Repo layout above). A future protocol-level ledger change has to be ported to all three by hand; nothing currently enforces they stay in sync beyond code review and comments cross-referencing each other.
 
 **History**: this document used to carry the protocol definition (eight message types, reply/sync locks, subscriptions, scheduled wakes) plus a long fix log. The protocol moved to PROTOCOL-FORMALISM.md, went through a formal review across Revs 1–8 (five errata found and fixed along the way — misdirected-reply discharge, lock deadlock recovery, heartbeat coalescing, deadline generalization, the drain window), and the Rev-8 migration then deleted locks, types, subscriptions, and the wake machinery outright. The spec's Appendix A records what changed; git history holds the rest. Erratum 6 (v0.3.1/v0.3.2) closed a follow-on gap in the same family: the misdirected-reply discharge fix (Erratum 1) had only ever been applied to the `owed` ledger's send-side check; the symmetric `obligations` ledger check in `deliver()`, and the two standalone `bin/` scripts' own copies of both checks, needed the same gate applied by hand.

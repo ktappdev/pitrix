@@ -3,7 +3,18 @@ import { Type } from "typebox";
 import { execSync } from "child_process";
 import { readFileSync, existsSync, statSync } from "fs";
 import { join } from "path";
-import { err, extractRole, effectiveAgentStatus, shellQuote } from "./shared";
+import {
+  belongsToWorkspace,
+  err,
+  extractPaneInfo,
+  extractRole,
+  effectiveAgentStatus,
+  isProtectedTabLabel,
+  isValidPaneId,
+  shellQuote,
+  tabLabelMap,
+} from "./shared";
+import { isCoordinatorId, isWorkerRoleLabel } from "../core/roles";
 import type { PitrixStore } from "../core/types";
 import { trackPane } from "../herdr/listener";
 
@@ -113,15 +124,20 @@ interface SplitTarget {
 const MIN_PANE_RATIO = 0.2; // pane must be ≥20% of workspace dimension to be split candidate
 const MIN_RESULT_RATIO = 0.15; // resulting pane must be ≥15% of workspace dimension
 
-function isCoordinatorLabel(label: string): boolean {
-  const stripped = label
-    .replace(
-      /[\u{26AA}\u{1F9ED}\u{1F528}\u{1F50D}\u{1F9EA}\u{1F3A8}\u{1F41B}\u{1F4CB}\u{2699}\u{1F3C3}]\s*/u,
-      "",
-    )
-    .trim()
-    .toLowerCase();
-  return stripped === "coordinator";
+/** True when a pane label names the coordinator, e.g. "📬 pitrix 🟢 coordinator"
+ *  or the legacy "🟢 coordinator". The role is the label's last word; the
+ *  pitrix badge and the role emoji are decoration. Exported for tests: this
+ *  gates the hard "never split the coordinator pane" rule, so a parsing
+ *  regression must be caught before it can cost the user their command pane. */
+export function isCoordinatorLabel(label: string): boolean {
+  const words = label
+    // Drop emoji, dots, and punctuation; keep letters, digits, spaces, hyphens.
+    .replace(/[^\p{L}\p{N}\s-]+/gu, " ")
+    .split(/\s+/);
+  const role = (words[words.length - 1] || "").toLowerCase();
+  // "morpheus" is the canonical Matrix coordinator name; isCoordinatorId
+  // accepts both it and the picode-lineage "coordinator".
+  return isCoordinatorId(role);
 }
 
 /** Fetch and parse the herdr API snapshot once. Returns panes, layouts, and
@@ -130,6 +146,7 @@ function isCoordinatorLabel(label: string): boolean {
 interface SnapshotData {
   panes: Array<Record<string, unknown>>;
   layouts: Array<Record<string, unknown>>;
+  tabs: Array<Record<string, unknown>>;
   rectMap: Map<string, { x: number; y: number; width: number; height: number }>;
 }
 
@@ -144,6 +161,9 @@ function fetchSnapshot(): SnapshotData | null {
       Record<string, unknown>
     >;
     const layouts = ((snap.layouts as Record<string, unknown>[] | undefined) || []) as Array<
+      Record<string, unknown>
+    >;
+    const tabs = ((snap.tabs as Record<string, unknown>[] | undefined) || []) as Array<
       Record<string, unknown>
     >;
 
@@ -164,7 +184,7 @@ function fetchSnapshot(): SnapshotData | null {
       }
     }
 
-    return { panes, layouts, rectMap };
+    return { panes, layouts, tabs, rectMap };
   } catch {
     return null;
   }
@@ -453,13 +473,19 @@ function findExistingPane(
   return bestMatch;
 }
 
-/** Look for an empty pane (no agent, no label, but has a terminal) in the
- *  target tab. Claiming an empty pane avoids an unnecessary split and keeps
- *  the layout compact.
+/** Look for an empty or dead pane in the target tab. Claiming it avoids an
+ *  unnecessary split and keeps the layout compact.
  *
- *  Criteria: agent is null, label is null/empty, terminal_id is set,
- *  AND no foreground process running (stale scripts block pane run).
- *  Must NOT be the coordinator's own pane.
+ *  Two kinds of pane are claimable:
+ *  1. Truly empty — no agent, no label, has terminal (fresh root pane).
+ *  2. Dead worker — no agent, but has a stale crew-role label (e.g.
+ *     "tank-1") and a terminal. The worker process exited but herdr kept
+ *     the pane. Without reclaiming it, the dead pane blocks grid growth:
+ *     getSplitTarget skips it (no agent_status) and solePaneInTab returns
+ *     null (2+ panes) → false tab_full → premature new-tab creation.
+ *
+ *  Both require: no foreground process running (stale scripts intercept
+ *  pane run text). Must NOT be the coordinator's own pane.
  *  Returns pane_id or null. */
 function findEmptyPane(
   workspaceId: string,
@@ -477,8 +503,13 @@ function findEmptyPane(
     const label = (pane.label as string) || "";
     const terminalId = (pane.terminal_id as string) || "";
 
-    // Empty = no agent, no label, but has a terminal we can run in
-    if (!agent && !label && terminalId) {
+    // Claimable: no agent + has terminal + (no label OR dead crew label)
+    if (!agent && terminalId) {
+      const role = extractRole(label);
+      const isDeadWorker = role !== "" && isWorkerRoleLabel(role);
+      const isTrulyEmpty = !label;
+      if (!isTrulyEmpty && !isDeadWorker) continue; // labeled non-crew (e.g. coordinator) — skip
+
       // Check for foreground processes — a stale script (e.g. pitrix_run
       // temp .sh) would intercept pane run text instead of letting pi
       // launch. Skip panes with running foreground processes.
@@ -499,6 +530,56 @@ function findEmptyPane(
     }
   }
   return null;
+}
+
+/** Build the shell command that launches a worker's pi session. One place so
+ *  every launch path (spawn, and any future revive) passes the same flags.
+ *
+ *  --append-system-prompt points workers at the Pitrix-specific persona file
+ *  instead of the global ~/.pi/agent/APPEND_SYSTEM.md (which is for Ken's
+ *  coding agent, not Pitrix). Passing the flag suppresses global discovery. */
+export function buildWorkerLaunchCommand(options: {
+  pitrixId: string;
+  model: string | null;
+  theme: string | null;
+}): string {
+  const parts = ["pi"];
+  if (options.model) parts.push(`--model ${shellQuote(options.model)}`);
+  if (options.theme) parts.push(`--pitrix-theme ${shellQuote(options.theme)}`);
+  parts.push(`--pitrix-id ${shellQuote(options.pitrixId)}`);
+  const pitrixPromptPath = `${process.env.HOME ?? ""}/.pi/agent/PITRIX_APPEND_SYSTEM.md`;
+  if (existsSync(pitrixPromptPath)) {
+    parts.push(`--append-system-prompt ${shellQuote(pitrixPromptPath)}`);
+  }
+  return parts.join(" ");
+}
+
+/** Poll for the worker's pitrix registration: the state.json written at its
+ *  session_start under .pitrix/pitrixes. herdr pins a booting pane at
+ *  agent_status "unknown" until its agent detection fires, so a slow pi
+ *  boot can outlast the idle-wait while the worker is perfectly fine —
+ *  which is how healthy spawns acquired a "did not become idle in 30s"
+ *  warning and a pitrix_list lag. A state.json with an mtime newer than the
+ *  launch moment is proof of life; returns true the moment it appears,
+ *  false when the timeout lapses without it. */
+export async function pollWorkerRegistration(
+  pitrixesRoot: string,
+  pitrixId: string,
+  sinceMs: number,
+  timeoutMs: number,
+  intervalMs = 2_000,
+): Promise<boolean> {
+  const statePath = join(pitrixesRoot, pitrixId, "state.json");
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      if (statSync(statePath).mtimeMs >= sinceMs) return true;
+    } catch {
+      // Not registered yet.
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
 }
 
 export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
@@ -543,7 +624,9 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
     }),
     async execute(_id, params, _signal, _onUpdate, _ctx) {
       if (store.role !== "coordinator") {
-        return err("pitrix_spawn_worker is coordinator-only — send work to your coordinator instead.");
+        return err(
+          "pitrix_spawn_worker is coordinator-only — send work to your coordinator instead.",
+        );
       }
 
       const paneId = process.env.HERDR_PANE_ID;
@@ -564,10 +647,31 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
         );
       }
 
+      if (!isValidPaneId(targetTabId)) {
+        return err(`Invalid tab_id "${targetTabId}" — expected Herdr format like w1:t3.`);
+      }
+      if (!belongsToWorkspace(targetTabId, workspaceId)) {
+        return err(
+          `tab_id ${targetTabId} is outside current Herdr workspace ${workspaceId}. Use an exact tab ID from pitrix_panes() or pitrix_tab_create().`,
+        );
+      }
+
       // Fetch snapshot once — reused by findEmptyPane, getSplitTarget, countPanesInTab
       const snap = fetchSnapshot();
       if (!snap) {
         return err("Failed to fetch herdr snapshot — is herdr running?");
+      }
+
+      // Refuse to spawn into user-owned tabs (e.g. "don't close — frontend").
+      // Those tabs are off-limits: never place workers there.
+      {
+        const labels = tabLabelMap(snap.tabs);
+        const targetLabel = labels.get(targetTabId) || "";
+        if (isProtectedTabLabel(targetLabel)) {
+          return err(
+            `Tab ${targetTabId} ("${targetLabel}") is user-owned ("don't close") — refusing to spawn there. Spawn in a worker tab or create one with pitrix_tab_create().`,
+          );
+        }
       }
 
       try {
@@ -592,7 +696,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
             // Get pane status to decide what to do
             try {
               const paneResult = herdrJson(`pane get ${existingPaneId}`);
-              const paneInfo = (paneResult.result as Record<string, unknown> | undefined) || {};
+              const paneInfo = extractPaneInfo(paneResult) || {};
               const label = (paneInfo.label as string) || "";
               const pitrixId = extractRole(label);
               const herdrStatus = (paneInfo.agent_status as string) || "unknown";
@@ -642,7 +746,7 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
           // Get the actual role from the pane label (could be "builder-1" etc.)
           try {
             const paneResult = herdrJson(`pane get ${newPaneId}`);
-            const paneInfo = (paneResult.result as Record<string, unknown> | undefined) || {};
+            const paneInfo = extractPaneInfo(paneResult) || {};
             const label = (paneInfo.label as string) || "";
             actualRole = extractRole(label) || params.role;
           } catch {
@@ -720,20 +824,14 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
         const theme = resolveTheme(params.theme);
 
         // 8. Build launch command (only for new panes)
-        // --append-system-prompt points workers at the Pitrix-specific persona file
-        // instead of the global ~/.pi/agent/APPEND_SYSTEM.md (which is for Ken's
-        // coding agent, not Pitrix). Passing the flag suppresses global discovery.
-        const parts = ["pi"];
-        if (model) parts.push(`--model ${shellQuote(model)}`);
-        if (theme) parts.push(`--pitrix-theme ${shellQuote(theme)}`);
-        parts.push(`--pitrix-id ${shellQuote(uniqueId)}`);
-        const pitrixPromptPath = `${process.env.HOME ?? ""}/.pi/agent/PITRIX_APPEND_SYSTEM.md`;
-        if (existsSync(pitrixPromptPath)) {
-            parts.push(`--append-system-prompt ${shellQuote(pitrixPromptPath)}`);
-        }
-        const launchCmd = parts.join(" ");
+        const launchCmd = buildWorkerLaunchCommand({
+          pitrixId: uniqueId,
+          model,
+          theme,
+        });
 
         // 9. Run launch command in new/claimed pane (not for reused panes)
+        const launchStartedAt = Date.now();
         if (!paneIdToUse) {
           // Safety net: if we claimed an empty pane, send Ctrl-C first to
           // kill any stale process that might intercept pane run text.
@@ -757,7 +855,23 @@ export function registerSpawnTool(pi: ExtensionAPI, store: PitrixStore) {
           try {
             herdr(`wait agent-status ${newPaneId} --status idle --timeout 30000`);
           } catch {
-            warning = "agent did not become idle within 30s timeout — may still be starting";
+            // herdr leaves a booting pane at agent_status "unknown" until its
+            // agent detection fires, so a slow pi boot can outlast the 30s
+            // wait with the worker perfectly fine. Before warning, poll for
+            // the worker's pitrix registration — a fresh state.json proves
+            // the worker is up, keeps the result warning-free for healthy
+            // spawns, and means pitrix_list can satisfy the exact-id check
+            // immediately.
+            const registered = await pollWorkerRegistration(
+              join(process.cwd(), ".pitrix", "pitrixes"),
+              uniqueId,
+              launchStartedAt,
+              30_000,
+            );
+            if (!registered) {
+              warning =
+                "agent did not become idle within 60s and never registered with pitrix — may still be starting, wedged, or failed to launch; inspect with pitrix_pane_read before re-dispatching";
+            }
           }
 
           // Soft signal: if tab has 4+ agent panes after this spawn, warn

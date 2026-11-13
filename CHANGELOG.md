@@ -6,6 +6,36 @@ All notable changes to pitrix are documented here. Format follows [Keep a Change
 
 ### Added
 
+- **Shared papercut journal replaces the per-pitrix work journal** — `.pitrix/issues.md`, one log for the whole workspace, with `PC-###` ids, repeat counting, and human-only resolution. Agents report friction through `pitrix_journal(action="report")` at the end of a work run; `action="list"` shows open issues and `action="archive"` still reads an old work journal. New `bin/issue-journal.mjs`, `src/tools/journal.ts`, `src/prompts/papercuts.md`. Human surfaces: `/pitrix-journal [open|solved|all|show PC-001|solve PC-001]` and `pitrix-cli.mjs journal`. Friction the crew would otherwise route around now gets fixed once instead of per worker.
+- **Pitrix runtime detection** — `src/runtime/detect.ts` resolves `PITRIX_RUNTIME` (`auto` default, `herdr`), so a coordinator that is not inside Herdr fails with one actionable message instead of a scattered `HERDR_ENV` check. A mistyped value is an error, not a silent downgrade.
+- **Persistent pitrix badge** — the pane label, terminal title, and an above-editor widget all read `📬 pitrix <emoji> <role>`, so a pitrix session is distinguishable from a plain pi session before any work starts.
+- **Bounded sit-reps** (`src/core/sitrep.ts`) — the coordinator's periodic sit-rep now wakes only when coordination is in flight (an obligation it sent, an armed barrier, or a reply it owes), and stops after 3 consecutive unchanged checks (`PITRIX_SITREP_MAX_IDLE`, `0` = poll forever). Idle workers that already replied are reusable context, not a reason for a full agent run. A paused timer re-arms on operator input or delivered traffic.
+- **`pitrix_wait action="cancel"`** — drop an armed barrier, e.g. one armed on a bad id, instead of waiting out its deadline.
+- **"Reply already arrived" warnings** — a settled-reply ring lets `pitrix_wait` and obligation matching tell "a reply landed before you armed the barrier" apart from "nothing has ever answered this id".
+- **Startup coordination restore** — a restarted coordinator gets its outstanding obligations, owed replies, and armed barriers echoed into context as a collapsed system message (no extra model turn) instead of re-deriving them.
+
+### Changed
+
+- **Coordinator pane tools are workspace-locked** — `pitrix_panes`, `pitrix_pane_read`, `pitrix_cleanup_panes`, `pitrix_tab_close`, and `pitrix_spawn_worker` refuse ids outside the current Herdr workspace.
+- **User-owned tabs are off-limits** — tabs whose label says "don't close" are never suggested for reuse, cleaned up, closed, or spawned into, including during startup stale-pane cleanup.
+- **`pitrix_spawn_worker` reclaims dead worker panes** — a labeled pane whose agent exited is claimed instead of blocking grid growth into a premature new tab, and a spawn that misses the 30s idle wait now polls for the worker's registration rather than warning about a worker that is merely booting slowly.
+- **`pitrix_purge` treats a dead PID as stale** and, with `force=true`, reconciles the coordinator's obligations, owed replies, and barriers instead of leaving them pointing at deleted directories.
+- **`pitrix_cleanup_panes` matches the crew** — bulk cleanup now uses the same role vocabulary as the rest of the build. It had kept the pre-Matrix list (builder, reviewer, scout…), so bulk cleanup silently matched nothing.
+- **`/pitrix-models` offers the crew** — the selector lists crew roles and hides retired `journal*` keys.
+- **Inbox injections are lossless** — a batch held by the injection gate (or a send that throws) is retained and retried instead of dropped, and `finalizeDrain`/deadline `persist` commits now run only after the send queues. Herdr pane-death notices go through the inbox rather than `sendUserMessage`, so a worker dying mid-compaction still reaches the coordinator.
+- **`pitrix_status`** reports the open papercut count; `pitrix_journal` is the papercut surface.
+
+### Removed
+
+- **Automatic work journaling** — fork journal, `journal`/`journal-cadence` model config, cadence gate, journal compaction, `--pitrix-journal*` flags (now deprecated no-ops), and `/pitrix-journal trim|clear|compact`. `src/journal.ts` keeps only the read-only archive helper used by `action="archive"`.
+
+### Fixed
+
+- **MCP test suite used the retired `.pitrix/threads` layout** — now `.pitrix/pitrixes`, which is what the server reads. 12 of 17 tests had been failing against a directory nothing writes.
+- **`cleanup_panes` and `tab_close` could act outside the workspace**, and `tab_close` could close a user-owned tab.
+
+### Added
+
 - **New `presenter` worker role** — pure communication bridge between coordinator and user. Displays completed work in a clean, separate pane. Relays user messages/questions back to coordinator. Does no work on its own (no research, no edits, no code, no spawning workers). Spawn at task wrap-up via `spawn_worker(role="presenter")`.
 - **Coordinator: "use the internet when in doubt" rule** — when uncertain, needs more info, or about to assume, coordinator should search using any available web search or URL fetch tools before directing workers. Works with any web extension (e.g. pi-web-access).
 - **Journal model + cadence configurable via `/pitrix-models`** — the interactive model selector now includes a `journal` role and a `(journal cadence)` entry. Set a cheap model for journal forks and choose cadence (`turn`/`done`/`off`) without CLI flags. Both also configurable via `.pitrix/models.json` keys `"journal"` and `"journal-cadence"`. CLI flags (`--pitrix-journal-model`, `--pitrix-journal`) still override.

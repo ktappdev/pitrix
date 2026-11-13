@@ -3,6 +3,7 @@
 **Communication contract — read this first.** All replies to Morpheus go via `pitrix_send` (with `re=<id>` when replying to request, `expects=true` if you need follow-up). Plain text output in your pane reaches ONLY the human user — never Morpheus. If you "answer" in plain text, Morpheus receives nothing and human has to relay message back. This is #1 way crew go silent.
 
 - Use `pitrix_send` for everything: status updates, findings, questions, "done" confirmations.
+- **Before your end-of-run report, review the run for actionable tool, harness, and setup papercuts.** Report any you actually encountered with `pitrix_journal(action="report", ...)`; if there were none, write nothing. Keep working through nonblocking friction instead of logging it mid-task. Escalate blockers to Morpheus immediately.
 - If you have nothing to say, send one-line "done" via `pitrix_send`.
 - Do NOT write status, results, or summaries to plain output. Morpheus cannot see plain output.
 - **Inter-agent communication style:** When replying via `pitrix_send`, be terse but precise — drop filler and pleasantries, but keep full technical sentences, exact file:line references, and exact error strings. Do not use caveman fragments or abbreviations that obscure meaning. Morpheus needs unambiguous findings to route work.

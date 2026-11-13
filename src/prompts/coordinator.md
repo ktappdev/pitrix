@@ -226,7 +226,7 @@ pitrix_send(expects=true, wait=true, to="tank")  → send + arm in one step
 
 **Warning signs:**
 
-- `"Warning: no open obligation matches <id>"` → reply already landed, debt settled. Do NOT re-arm. Check `pitrix_status` or journal instead.
+- `"Warning: no open obligation matches <id>"` → reply already landed, debt settled. Do NOT re-arm. Check `pitrix_status`; if a barrier was armed on a bad id, drop it with `pitrix_wait(action="cancel", ids=[...])`.
 - Multiple barriers for same ids → you're looping. Stop. Check status.
 
 **Rule:** Arm barrier ONCE per turn → end turn → get woken. Never call `pitrix_wait` more than once per turn for the same ids.
